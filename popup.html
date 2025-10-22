@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+      <style>
+        #status { display: none; }
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      width: 420px;
+      max-width: 100vw;
+      max-height: 600px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+      font-size: 13px;
+      background: #f8f9fa;
+      color: #2d3748;
+      line-height: 1.4;
+      overflow-x: hidden;
+    }
+    
+    .header {
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: white;
+      padding: 18px 20px;
+      text-align: center;
+    }
+    
+    .header h1 {
+      font-size: 19px;
+      font-weight: 700;
+      margin-bottom: 3px;
+      letter-spacing: -0.5px;
+    }
+    
+    .header .subtitle {
+      font-size: 12px;
+      opacity: 0.9;
+    }
+    
+    .tabs {
+      display: flex;
+      background: white;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    
+    .tab {
+      flex: 1;
+      padding: 13px 12px;
+      background: none;
+      border: none;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: #718096;
+      border-bottom: 3px solid transparent;
+      transition: all 0.2s ease;
+    }
+    
+    .tab:hover {
+      background: #f7fafc;
+      color: #4a5568;
+    }
+    
+    .tab.active {
+      color: #667eea;
+      border-bottom-color: #667eea;
+      background: #f8f9ff;
+    }
+    
+    .tab-content {
+      max-height: 480px;
+      overflow-y: auto;
+    }
+    
+    .tab-panel {
+      display: none;
+      padding: 20px;
+      background: white;
+    }
+    
+    .tab-panel.active {
+      display: block;
+    }
+    
+    .card {
+      margin-bottom: 20px;
+      background: white;
+      border-radius: 12px;
+      padding: 20px;
+      border: 1px solid #e2e8f0;
+    }
+    
+    .card h3 {
+      font-size: 15px;
+      font-weight: 700;
+      margin-bottom: 18px;
+      color: #2d3748;
+    }
+    
+    .form-group {
+      margin-bottom: 18px;
+    }
+    
+    .form-group:last-child {
+      margin-bottom: 0;
+    }
+    
+    label {
+      display: block;
+      margin-bottom: 8px;
+      font-weight: 600;
+      font-size: 13px;
+      color: #4a5568;
+    }
+    
+    input[type="text"], input[type="password"], input[type="number"], select {
+      width: 100%;
+      padding: 12px 16px;
+      border: 2px solid #e2e8f0;
+      border-radius: 12px;
+      font-size: 14px;
+      font-family: inherit;
+      transition: all 0.2s ease;
+      background: #f7fafc;
+    }
+    
+    input:focus, select:focus {
+      outline: none;
+      border-color: #667eea;
+      background: white;
+    }
+    
+    .button {
+      width: 100%;
+      padding: 12px 20px;
+      border: none;
+      border-radius: 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      margin-bottom: 12px;
+    }
+    
+    .button:last-child {
+      margin-bottom: 0;
+    }
+    
+    .button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    
+    .button.primary {
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: white;
+    }
+    
+    .button.primary:hover:not(:disabled) {
+      transform: translateY(-1px);
+    }
+    
+    .button.secondary {
+      background: #f7fafc;
+      color: #4a5568;
+      border: 2px solid #e2e8f0;
+    }
+    
+    .button.danger {
+      background: linear-gradient(135deg, #fc8181 0%, #e53e3e 100%);
+      color: white;
+    }
+    
+    /* Toggle Switch Styles */
+    .toggle-group {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      background: #f7fafc;
+      border-radius: 12px;
+      margin-bottom: 12px;
+    }
+    
+    .toggle-group .toggle-label {
+      font-weight: 600;
+      font-size: 13px;
+      color: #4a5568;
+      margin: 0;
+      flex: 1;
+    }
+    
+    .toggle-switch {
+      position: relative;
+      display: inline-block;
+      width: 48px;
+      height: 24px;
+      cursor: pointer;
+    }
+    
+    .toggle-switch input {
+      position: absolute;
+      opacity: 0;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+      z-index: 2;
+      margin: 0;
+      top: 0;
+      left: 0;
+    }
+    
+    .toggle-slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background-color: #cbd5e0;
+      transition: background 0.3s;
+      border-radius: 24px;
+      pointer-events: none;
+    }
+    
+    .toggle-slider:before {
+      position: absolute;
+      content: "";
+      height: 18px;
+      width: 18px;
+      left: 3px;
+      bottom: 3px;
+      background-color: white;
+      transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+      border-radius: 50%;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    }
+    
+    .toggle-switch input:checked + .toggle-slider {
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      box-shadow: 0 2px 8px rgba(102, 126, 234, 0.3);
+    }
+    
+    .toggle-switch input:checked + .toggle-slider:before {
+      transform: translateX(24px);
+    }
+    
+    .toggle-switch input:focus + .toggle-slider {
+      box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.2);
+    }
+    
+    .toggle-switch:hover .toggle-slider {
+      background-color: #a0aec0;
+    }
+    
+    .toggle-switch:hover input:checked + .toggle-slider {
+      background: linear-gradient(135deg, #764ba2 0%, #667eea 100%);
+    }
+    
+    .toggle-switch:active .toggle-slider:before {
+      width: 22px;
+    }
+    
+    .toggle-switch input:disabled {
+      cursor: not-allowed;
+    }
+    
+    .toggle-switch input:disabled + .toggle-slider {
+      opacity: 0.5;
+      background-color: #e2e8f0;
+      cursor: not-allowed;
+    }
+    
+    .toggle-switch input:disabled + .toggle-slider:before {
+      background-color: #cbd5e0;
+    }
+    
+    .status-text {
+      font-size: 12px;
+      color: #718096;
+      margin-top: 8px;
+      padding-left: 16px;
+    }
+    
+    .status-text.active {
+      color: #38a169;
+      font-weight: 500;
+    }
+    
+    .transfer-stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin: 12px 0;
+      padding: 12px;
+      background: white;
+      border-radius: 8px;
+      border: 1px solid #e2e8f0;
+    }
+    
+    .stat-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: #f7fafc;
+      transition: all 0.2s ease;
+      cursor: help;
+    }
+    
+    .stat-item:hover {
+      background: #edf2f7;
+      transform: translateY(-1px);
+    }
+    
+    .stat-label {
+      font-size: 11px;
+      color: #718096;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    
+    .stat-value {
+      font-size: 14px;
+      font-weight: 700;
+      color: #2d3748;
+      padding: 2px 4px;
+      border-radius: 4px;
+      transition: all 0.3s ease;
+    }
+    
+    .stat-item:nth-child(1) .stat-value { color: #4a5568; }
+    .stat-item:nth-child(2) .stat-value { color: #38a169; }
+    .stat-item:nth-child(3) .stat-value { 
+      color: #ed8936;
+      animation: pulse 2s infinite;
+    }
+    .stat-item:nth-child(4) .stat-value { color: #3182ce; }
+    
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.7; }
+    }
+    
+    @keyframes flash {
+      0%, 100% { 
+        background-color: rgba(49, 130, 206, 0.2);
+        transform: scale(1);
+      }
+      50% { 
+        background-color: rgba(49, 130, 206, 0.4);
+        transform: scale(1.1);
+      }
+    }
+    
+    .help-text {
+      font-size: 12px;
+      color: #718096;
+      margin-top: 5px;
+      line-height: 1.3;
+    }
+    
+    #apiKeyStatus {
+      font-weight: 500;
+    }
+    
+    .domain-input-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    
+    .domain-input {
+      flex: 1;
+    }
+    
+    .action-btn {
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      border: none;
+      border-radius: 12px;
+      padding: 12px 16px;
+      color: white;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      white-space: nowrap;
+    }
+    
+    .action-btn:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+    }
+    
+    .magic-btn {
+      background: linear-gradient(135deg, #f6ad55 0%, #ed8936 100%);
+      padding: 12px 14px;
+      font-size: 18px;
+    }
+    
+    .magic-btn:hover {
+      background: linear-gradient(135deg, #f6ad55 0%, #dd6b20 100%);
+    }
+    
+    .magic-btn.magic-success {
+      animation: magicPulse 0.5s ease;
+    }
+    
+    @keyframes magicPulse {
+      0% { transform: scale(1); }
+      50% { transform: scale(1.1); background: linear-gradient(135deg, #48bb78 0%, #38a169 100%); }
+      100% { transform: scale(1); }
+    }
+    
+    .domains-display {
+      background: #f7fafc;
+      border: 2px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 16px;
+      min-height: 120px;
+      max-height: 200px;
+      overflow-y: auto;
+      margin-bottom: 16px;
+    }
+    
+    .domain-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    
+    .domain-tag {
+      display: inline-flex;
+      align-items: center;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: white;
+      padding: 6px 10px 6px 8px;
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 600;
+      gap: 6px;
+      opacity: 0;
+      transform: scale(0.8);
+      animation: tagAppear 0.2s ease forwards;
+    }
+    
+    .domain-tag.show {
+      opacity: 1;
+      transform: scale(1);
+    }
+    
+    .domain-tag.highlight {
+      animation: tagHighlight 1s ease;
+    }
+    
+    .domain-tag.removing {
+      animation: tagRemove 0.2s ease forwards;
+    }
+    
+    @keyframes tagAppear {
+      to { opacity: 1; transform: scale(1); }
+    }
+    
+    @keyframes tagHighlight {
+      0%, 100% { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }
+      50% { background: linear-gradient(135deg, #f6ad55 0%, #ed8936 100%); transform: scale(1.05); }
+    }
+    
+    @keyframes tagRemove {
+      to { opacity: 0; transform: scale(0.8); }
+    }
+    
+    .domain-icon {
+      font-size: 14px;
+    }
+    
+    .domain-text {
+      max-width: 200px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    
+    .domain-tag-remove {
+      background: rgba(255, 255, 255, 0.2);
+      border: none;
+      border-radius: 50%;
+      width: 20px;
+      height: 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 14px;
+      color: white;
+      transition: all 0.2s ease;
+    }
+    
+    .domain-tag-remove:hover {
+      background: rgba(255, 255, 255, 0.3);
+    }
+    
+    .empty-text {
+      color: #a0aec0;
+      font-style: italic;
+      display: block;
+      text-align: center;
+      padding: 20px;
+    }
+    
+    .logs-controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr auto;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    
+    .logs-container {
+      max-height: 200px;
+      overflow-y: auto;
+      background: #1a202c;
+      border-radius: 12px;
+      padding: 16px;
+      font-family: 'Monaco', 'Menlo', monospace;
+      font-size: 11px;
+      color: #68d391;
+      margin-bottom: 20px;
+    }
+    
+    .log-entry {
+      margin-bottom: 4px;
+      line-height: 1.4;
+      word-break: break-all;
+    }
+    
+    .log-level-ERROR { color: #fc8181; }
+    .log-level-WARN { color: #f6ad55; }
+    .log-level-INFO { color: #63b3ed; }
+    .log-level-DEBUG { color: #68d391; }
+    
+    .logs-actions {
+      display: flex;
+      gap: 12px;
+    }
+    
+    .logs-actions .button {
+      flex: 1;
+      margin-bottom: 0;
+    }
+    
+    .storage-info {
+      background: #f7fafc;
+      border: 2px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 16px;
+      font-size: 13px;
+      color: #4a5568;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    
+    .storage-ok { color: #38a169; }
+    .storage-warning { color: #d69e2e; }
+    
+    .loading {
+      display: inline-block;
+      width: 13px;
+      height: 13px;
+      border: 2px solid rgba(255, 255, 255, 0.3);
+      border-radius: 50%;
+      border-top-color: #fff;
+      animation: spin 0.8s ease-in-out infinite;
+      margin-right: 7px;
+    }
+    
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    
+    ::-webkit-scrollbar {
+      width: 4px;
+    }
+    
+    ::-webkit-scrollbar-track {
+      background: #f1f5f9;
+      border-radius: 2px;
+    }
+    
+    ::-webkit-scrollbar-thumb {
+      background: #cbd5e0;
+      border-radius: 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Put.io Manager</h1>
+    <div class="subtitle">Transfer Management</div>
+  </div>
+  
+  <div class="tabs">
+    <button class="tab active" data-tab="settings">⚙️ Settings</button>
+    <button class="tab" data-tab="domains">🌐 Domains</button>
+    <button class="tab" data-tab="logs">📋 Logs</button>
+  </div>
+  
+  <div class="tab-content">
+    <div id="settings" class="tab-panel active">
+      <div class="card">
+        <h3>🔑 Put.io Configuration</h3>
+        <div class="form-group">
+          <label for="apiKey">API Key</label>
+          <input type="text" id="apiKey" placeholder="Enter your Put.io API key" autocomplete="off">
+          <div id="apiKeyStatus" class="help-text" style="margin-top: 8px;"></div>
+          <div class="help-text">Get your API key from Put.io account settings • Auto-saves</div>
+        </div>
+        
+        <div class="form-group">
+          <label for="retentionDays">Retention Period (days)</label>
+          <input type="number" id="retentionDays" min="1" max="30" value="7">
+          <div class="help-text">How long to remember submitted transfers • Auto-saves</div>
+        </div>
+      </div>
+      
+      <div class="card">
+        <h3>🤖 Auto-Cancel Seeding</h3>
+        <div class="toggle-group">
+          <div class="toggle-label">Auto-cancel seeding transfers</div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="autoCancelToggle">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div id="autoCancelStatus" class="status-text">Inactive</div>
+        <div id="transferStats" class="transfer-stats" style="display: none;">
+          <div class="stat-item" title="Total active transfers">
+            <span class="stat-label">Total:</span>
+            <span class="stat-value" id="statTotal">0</span>
+          </div>
+          <div class="stat-item" title="Transfers completed and ready">
+            <span class="stat-label">Completed:</span>
+            <span class="stat-value" id="statCompleted">0</span>
+          </div>
+          <div class="stat-item" title="Currently seeding (will be cancelled)">
+            <span class="stat-label">Seeding:</span>
+            <span class="stat-value" id="statSeeding">0</span>
+          </div>
+          <div class="stat-item" title="Seeding cancelled this session">
+            <span class="stat-label">Cancelled:</span>
+            <span class="stat-value" id="statCancelled">0</span>
+          </div>
+        </div>
+        <div class="help-text">Automatically stops seeding after transfers complete</div>
+      </div>
+      
+      <div class="card">
+        <h3>🗑️ Data Management</h3>
+        <div class="storage-info" id="storageInfo">
+          <span>Calculating storage usage...</span>
+        </div>
+        <button id="clearTransfers" class="button danger">Clear Transfer History</button>
+        <div class="help-text">This action cannot be undone</div>
+      </div>
+    </div>
+    
+    <div id="domains" class="tab-panel">
+      <div class="card">
+        <h3>🌐 Whitelisted Domains <span id="domainCount" style="font-weight: 400; color: #718096; font-size: 13px;"></span></h3>
+        
+        <div class="domain-input-row">
+          <input type="text" class="domain-input" id="domainInput" placeholder="example.com">
+          <button class="action-btn magic-btn" id="magicDomainBtn" title="Add current site">🪄</button>
+          <button class="action-btn" id="addDomainBtn">Add</button>
+        </div>
+        
+        <div class="domains-display">
+          <div class="domain-tags" id="domainTags">
+            <span class="empty-text">No domains added yet. Add domains to enable Put.io icons on those sites.</span>
+          </div>
+        </div>
+        
+        <div class="help-text">Only magnet links on these domains will show Put.io icons • Auto-saves</div>
+      </div>
+    </div>
+    
+    <div id="logs" class="tab-panel">
+      <div class="card">
+        <h3>📋 Extension Logs</h3>
+        
+        <div class="logs-controls">
+          <select id="logLevel">
+            <option value="">All Levels</option>
+            <option value="ERROR">Errors</option>
+            <option value="WARN">Warnings</option>
+            <option value="INFO">Info</option>
+            <option value="DEBUG">Debug</option>
+          </select>
+          
+          <select id="logComponent">
+            <option value="">All Components</option>
+            <option value="Background">Background</option>
+            <option value="Content">Content</option>
+            <option value="Popup">Popup</option>
+            <option value="Utils">Utils</option>
+            <option value="Logger">Logger</option>
+          </select>
+          
+          <input type="number" id="logLimit" value="30" min="10" max="100" placeholder="Limit">
+        </div>
+        
+        <div id="logsContainer" class="logs-container">
+          <div class="log-entry">Loading logs...</div>
+        </div>
+        
+        <div class="logs-actions">
+          <button id="refreshLogs" class="button primary">Refresh</button>
+          <button id="clearLogs" class="button danger">Clear</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  
+  <script src="config.js"></script>
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
