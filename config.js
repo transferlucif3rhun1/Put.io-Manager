@@ -1,7 +1,7 @@
 const CONFIG = Object.freeze({
   API: {
     BASE_URL: 'https://api.put.io/v2',
-    TIMEOUT: 15000,
+    TIMEOUT: 30000,
     RETRY_ATTEMPTS: 3,
     RETRY_DELAY: 1000,
     ENDPOINTS: {
@@ -54,7 +54,7 @@ const CONFIG = Object.freeze({
     MAGNET_HASH: /xt=urn:btih:([a-f0-9]{40})/i,
     DOMAIN: /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/,
     URL: /^https?:\/\/(www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)$/,
-    API_KEY: /^[A-Z0-9]{10,}$/
+    API_KEY: /^[A-Za-z0-9_\-]{10,}$/
   },
   
   UI: {
