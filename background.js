@@ -4,103 +4,156 @@ class APIService {
   constructor() {
     this.activeRequests = new Set();
     this.requestQueue = [];
+    this.retryDelays = [1000, 2000, 4000];
   }
-  
+
   async request(endpoint, options = {}) {
     const apiKey = await this.getApiKey();
-    
+
     if (!apiKey) {
       throw new ExtensionError(
         CONFIG.MESSAGES.ERROR.API_KEY_REQUIRED,
         'AUTH_ERROR'
       );
     }
-    
+
     await this.waitForSlot();
     const requestId = this.generateRequestId();
-    
+
     try {
       this.activeRequests.add(requestId);
-      
-      const response = await this.executeRequest(endpoint, {
+
+      const url = this.buildUrl(endpoint, apiKey);
+      const response = await this.executeRequest(url, {
         ...options,
         headers: {
-          'Authorization': `Bearer ${apiKey}`,
           'Accept': 'application/json',
           ...options.headers
         }
       });
-      
+
       if (!response.ok) {
         await this.handleErrorResponse(response, endpoint);
       }
-      
-      return await response.json();
-      
+
+      const data = await response.json();
+
+      if (data.status === 'ERROR') {
+        throw new ExtensionError(
+          data.error_message || 'API request failed',
+          'API_ERROR',
+          { endpoint, response: data }
+        );
+      }
+
+      return data;
+
     } finally {
       this.activeRequests.delete(requestId);
       this.processQueue();
     }
   }
-  
-  async executeRequest(endpoint, options) {
+
+  buildUrl(endpoint, apiKey) {
+    const url = new URL(`${CONFIG.API.BASE_URL}${endpoint}`);
+    url.searchParams.set('oauth_token', apiKey);
+    return url.toString();
+  }
+
+  async executeRequest(url, options, attempt = 1) {
     const controller = new AbortController();
     const timeoutId = setTimeout(
       () => controller.abort(),
       CONFIG.API.TIMEOUT
     );
-    
+
     try {
-      const response = await fetch(
-        `${CONFIG.API.BASE_URL}${endpoint}`,
-        {
-          ...options,
-          signal: controller.signal
-        }
-      );
-      
+      const response = await fetch(url, {
+        ...options,
+        signal: controller.signal
+      });
+
       clearTimeout(timeoutId);
       return response;
-      
+
     } catch (error) {
       clearTimeout(timeoutId);
-      
+
       if (error.name === 'AbortError') {
+        if (attempt < this.retryDelays.length + 1) {
+          const delay = this.retryDelays[attempt - 1];
+          Logger.warn('APIService', `Request timeout, retrying in ${delay}ms (attempt ${attempt})`, { url });
+          await new Promise(resolve => setTimeout(resolve, delay));
+          return this.executeRequest(url, options, attempt + 1);
+        }
+
         throw new ExtensionError(
           CONFIG.MESSAGES.ERROR.TIMEOUT,
           'TIMEOUT',
-          { endpoint }
+          { url, attempts: attempt }
         );
       }
-      
+
+      if (attempt < this.retryDelays.length + 1 && this.isRetryableError(error)) {
+        const delay = this.retryDelays[attempt - 1];
+        Logger.warn('APIService', `Network error, retrying in ${delay}ms (attempt ${attempt})`, { url, error: error.message });
+        await new Promise(resolve => setTimeout(resolve, delay));
+        return this.executeRequest(url, options, attempt + 1);
+      }
+
       throw new ExtensionError(
         CONFIG.MESSAGES.ERROR.NETWORK_ERROR,
         'NETWORK_ERROR',
-        { endpoint, error: error.message }
+        { url, error: error.message, attempts: attempt }
       );
     }
   }
-  
+
+  isRetryableError(error) {
+    return error.message.includes('Failed to fetch') ||
+           error.message.includes('Network request failed') ||
+           error.message.includes('ERR_CONNECTION') ||
+           error.message.includes('ERR_NETWORK');
+  }
+
   async handleErrorResponse(response, endpoint) {
-    const errorData = await response.json().catch(() => ({}));
-    
+    let errorData = {};
+    let errorText = '';
+
+    try {
+      const contentType = response.headers.get('content-type') || '';
+
+      if (contentType.includes('application/json')) {
+        errorData = await response.json();
+        errorText = errorData.error_message || '';
+      } else {
+        errorText = await response.text();
+        errorText = errorText.substring(0, 200);
+      }
+    } catch (e) {
+      Logger.debug('APIService', 'Failed to parse error response', e);
+    }
+
     const errorMessages = {
       [CONFIG.HTTP_STATUS.UNAUTHORIZED]: CONFIG.MESSAGES.ERROR.API_KEY_INVALID,
-      [CONFIG.HTTP_STATUS.RATE_LIMIT]: 'Rate limit exceeded',
-      [CONFIG.HTTP_STATUS.SERVER_ERROR]: 'Server error'
+      [CONFIG.HTTP_STATUS.FORBIDDEN]: CONFIG.MESSAGES.ERROR.API_KEY_INVALID,
+      [CONFIG.HTTP_STATUS.RATE_LIMIT]: 'Rate limit exceeded. Please wait and try again.',
+      [CONFIG.HTTP_STATUS.SERVER_ERROR]: 'Put.io server error. Please try again later.'
     };
-    
-    const message = errorData.error_message || 
-                   errorMessages[response.status] || 
-                   `HTTP ${response.status}`;
-    
+
+    const message = errorData.error_message ||
+                   errorMessages[response.status] ||
+                   errorText ||
+                   `HTTP ${response.status} error`;
+
     throw new ExtensionError(message, 'API_ERROR', {
       status: response.status,
       endpoint,
-      response: errorData
+      response: errorData,
+      statusText: response.statusText
     });
   }
-  
+
   async waitForSlot() {
     while (this.activeRequests.size >= CONFIG.LIMITS.MAX_CONCURRENT_REQUESTS) {
       await new Promise(resolve => {
@@ -108,24 +161,30 @@ class APIService {
       });
     }
   }
-  
+
   processQueue() {
     const resolve = this.requestQueue.shift();
     if (resolve) resolve();
   }
-  
+
   async getApiKey() {
     const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.API_KEY]);
-    return storage[CONFIG.STORAGE.KEYS.API_KEY];
+    const apiKey = storage[CONFIG.STORAGE.KEYS.API_KEY];
+
+    if (apiKey) {
+      return apiKey.trim();
+    }
+
+    return null;
   }
-  
+
   generateRequestId() {
     return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
   }
-  
+
   async sendMagnet(magnetLink) {
     const validation = Validators.magnet(magnetLink);
-    
+
     if (!validation.valid) {
       throw new ExtensionError(
         CONFIG.MESSAGES.ERROR.MAGNET_INVALID,
@@ -133,30 +192,34 @@ class APIService {
         { error: validation.error }
       );
     }
-    
-    return this.request(CONFIG.API.ENDPOINTS.TRANSFERS_ADD, {
+
+    const response = await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_ADD, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         url: magnetLink,
-        save_parent_id: 0
-      })
+        save_parent_id: '0'
+      }).toString()
     });
+
+    return response;
   }
-  
+
   async getTransfers() {
     const response = await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_LIST);
     return response.transfers || [];
   }
-  
+
   async cancelTransfer(transferId) {
-    return this.request(CONFIG.API.ENDPOINTS.TRANSFERS_CANCEL, {
+    const response = await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_CANCEL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
         transfer_ids: String(transferId)
-      })
+      }).toString()
     });
+
+    return response;
   }
 }
 
@@ -166,6 +229,7 @@ class TransferMonitor {
     this.notifications = notifications;
     this.watchedTransfers = new Map();
     this.isActive = false;
+    this.consecutiveErrors = 0;
     this.stats = {
       total: 0,
       completed: 0,
@@ -177,21 +241,23 @@ class TransferMonitor {
   
   async start() {
     if (this.isActive) return;
-    
+
     this.isActive = true;
+    this.consecutiveErrors = 0;
     await this.loadWatchedTransfers();
     await this.loadStats();
     await this.check();
-    
+
     chrome.alarms.create(CONFIG.ALARMS.TRANSFER_CHECK, {
       periodInMinutes: CONFIG.TIMERS.TRANSFER_CHECK_SLOW / 60000
     });
-    
+
     Logger.info('TransferMonitor', 'Started monitoring');
   }
   
   async stop() {
     this.isActive = false;
+    this.consecutiveErrors = 0;
     this.watchedTransfers.clear();
     this.stats = {
       total: 0,
@@ -200,27 +266,27 @@ class TransferMonitor {
       cancelled: 0,
       lastCheck: null
     };
-    
+
     await chrome.alarms.clear(CONFIG.ALARMS.TRANSFER_CHECK);
     await chrome.storage.local.set({
       [CONFIG.STORAGE.KEYS.WATCHED]: {},
       'autoCancelStats': this.stats
     });
-    
+
     Logger.info('TransferMonitor', 'Stopped monitoring');
   }
   
   async check() {
     if (!this.isActive) return;
-    
+
     try {
       const transfers = await this.api.getTransfers();
       let hasFinishing = false;
-      
+
       this.stats.total = transfers.length;
       this.stats.completed = 0;
       this.stats.seeding = 0;
-      
+
       for (const transfer of transfers) {
         if (transfer.status === 'COMPLETED') {
           this.stats.completed++;
@@ -229,17 +295,30 @@ class TransferMonitor {
         } else if (transfer.status === 'FINISHING') {
           hasFinishing = true;
         }
-        
+
         await this.processTransfer(transfer);
       }
-      
+
       this.stats.lastCheck = Date.now();
+      this.consecutiveErrors = 0;
       await this.saveWatchedTransfers();
       await this.saveStats();
       await this.updateCheckInterval(hasFinishing);
-      
+
     } catch (error) {
-      Logger.error('TransferMonitor', 'Check failed', error);
+      this.consecutiveErrors = (this.consecutiveErrors || 0) + 1;
+      Logger.error('TransferMonitor', `Check failed (${this.consecutiveErrors} consecutive errors)`, error);
+
+      if (this.consecutiveErrors >= 5) {
+        Logger.warn('TransferMonitor', 'Too many consecutive errors, stopping monitor');
+        await this.notifications.sendSilent(
+          'Transfer monitoring paused due to repeated errors. Please check your API key.',
+          'error'
+        );
+        await this.stop();
+      } else {
+        await this.updateCheckInterval(false);
+      }
     }
   }
   
@@ -277,9 +356,14 @@ class TransferMonitor {
       await this.saveStats();
       await this.notifications.sendSilent(`Cancelled seeding: ${transfer.name}`, 'info');
       Logger.info('TransferMonitor', `Cancelled seeding: ${transfer.name}`);
-      
+
     } catch (error) {
       Logger.error('TransferMonitor', `Failed to cancel: ${transfer.name}`, error);
+
+      if (error.code === 'AUTH_ERROR' || error.code === 'API_ERROR') {
+        Logger.warn('TransferMonitor', 'Authentication/API error during cancel, stopping monitor');
+        await this.stop();
+      }
     }
   }
   

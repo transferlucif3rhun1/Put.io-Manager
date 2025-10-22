@@ -245,16 +245,18 @@ class Validators {
     if (!key || typeof key !== 'string') {
       return { valid: false, error: 'Invalid input type' };
     }
-    
-    if (key.length < CONFIG.LIMITS.MIN_API_KEY_LENGTH) {
+
+    const trimmedKey = key.trim();
+
+    if (trimmedKey.length < CONFIG.LIMITS.MIN_API_KEY_LENGTH) {
       return { valid: false, error: 'API key too short' };
     }
-    
-    if (!CONFIG.REGEX.API_KEY.test(key)) {
+
+    if (!CONFIG.REGEX.API_KEY.test(trimmedKey)) {
       return { valid: false, error: 'Invalid API key format' };
     }
-    
-    return { valid: true };
+
+    return { valid: true, key: trimmedKey };
   }
   
   static normalizeDomain(input) {
