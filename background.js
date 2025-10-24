@@ -5,9 +5,15 @@ class APIService {
     this.activeRequests = new Set();
     this.requestQueue = [];
     this.retryDelays = [1000, 2000, 4000];
+    this.abortControllers = new Map();
+    this.isShuttingDown = false;
   }
 
   async request(endpoint, options = {}) {
+    if (this.isShuttingDown) {
+      throw new ExtensionError('Service is shutting down', 'SHUTDOWN');
+    }
+
     const apiKey = await this.getApiKey();
 
     if (!apiKey) {
@@ -24,7 +30,7 @@ class APIService {
       this.activeRequests.add(requestId);
 
       const url = this.buildUrl(endpoint, apiKey);
-      const response = await this.executeRequest(url, {
+      const response = await this.executeRequest(url, requestId, {
         ...options,
         headers: {
           'Accept': 'application/json',
@@ -50,6 +56,7 @@ class APIService {
 
     } finally {
       this.activeRequests.delete(requestId);
+      this.abortControllers.delete(requestId);
       this.processQueue();
     }
   }
@@ -60,8 +67,10 @@ class APIService {
     return url.toString();
   }
 
-  async executeRequest(url, options, attempt = 1) {
+  async executeRequest(url, requestId, options, attempt = 1) {
     const controller = new AbortController();
+    this.abortControllers.set(requestId, controller);
+
     const timeoutId = setTimeout(
       () => controller.abort(),
       CONFIG.API.TIMEOUT
@@ -80,11 +89,15 @@ class APIService {
       clearTimeout(timeoutId);
 
       if (error.name === 'AbortError') {
+        if (this.isShuttingDown) {
+          throw new ExtensionError('Request aborted due to shutdown', 'SHUTDOWN');
+        }
+
         if (attempt < this.retryDelays.length + 1) {
           const delay = this.retryDelays[attempt - 1];
           Logger.warn('APIService', `Request timeout, retrying in ${delay}ms (attempt ${attempt})`, { url });
           await new Promise(resolve => setTimeout(resolve, delay));
-          return this.executeRequest(url, options, attempt + 1);
+          return this.executeRequest(url, requestId, options, attempt + 1);
         }
 
         throw new ExtensionError(
@@ -98,7 +111,7 @@ class APIService {
         const delay = this.retryDelays[attempt - 1];
         Logger.warn('APIService', `Network error, retrying in ${delay}ms (attempt ${attempt})`, { url, error: error.message });
         await new Promise(resolve => setTimeout(resolve, delay));
-        return this.executeRequest(url, options, attempt + 1);
+        return this.executeRequest(url, requestId, options, attempt + 1);
       }
 
       throw new ExtensionError(
@@ -180,6 +193,24 @@ class APIService {
 
   generateRequestId() {
     return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  }
+
+  async shutdown() {
+    Logger.info('APIService', 'Shutting down, aborting active requests');
+    this.isShuttingDown = true;
+
+    // Abort all active requests
+    this.abortControllers.forEach((controller, requestId) => {
+      try {
+        controller.abort();
+      } catch (error) {
+        Logger.debug('APIService', 'Failed to abort request', { requestId });
+      }
+    });
+
+    this.abortControllers.clear();
+    this.activeRequests.clear();
+    this.requestQueue = [];
   }
 
   async sendMagnet(magnetLink) {
@@ -310,13 +341,29 @@ class TransferMonitor {
       Logger.error('TransferMonitor', `Check failed (${this.consecutiveErrors} consecutive errors)`, error);
 
       if (this.consecutiveErrors >= 5) {
-        Logger.warn('TransferMonitor', 'Too many consecutive errors, stopping monitor');
+        Logger.warn('TransferMonitor', 'Too many consecutive errors, pausing for 5 minutes');
         await this.notifications.sendSilent(
-          'Transfer monitoring paused due to repeated errors. Please check your API key.',
-          'error'
+          'Transfer monitoring paused due to repeated errors. Will retry in 5 minutes.',
+          'warning'
         );
-        await this.stop();
+
+        // Pause monitoring but don't stop completely - retry after 5 minutes
+        this.isActive = false;
+        await chrome.alarms.clear(CONFIG.ALARMS.TRANSFER_CHECK);
+
+        setTimeout(async () => {
+          if (!this.isActive) {
+            Logger.info('TransferMonitor', 'Attempting to restart after error pause');
+            this.consecutiveErrors = 0;
+            this.isActive = true;
+            await this.check();
+            await chrome.alarms.create(CONFIG.ALARMS.TRANSFER_CHECK, {
+              periodInMinutes: CONFIG.TIMERS.TRANSFER_CHECK_SLOW / 60000
+            });
+          }
+        }, 300000); // 5 minutes
       } else {
+        // Increase check interval when experiencing errors
         await this.updateCheckInterval(false);
       }
     }
@@ -324,7 +371,7 @@ class TransferMonitor {
   
   async processTransfer(transfer) {
     const id = String(transfer.id);
-    
+
     switch (transfer.status) {
       case 'FINISHING':
         if (!this.watchedTransfers.has(id)) {
@@ -335,14 +382,18 @@ class TransferMonitor {
           Logger.info('TransferMonitor', `Watching: ${transfer.name}`);
         }
         break;
-        
+
       case 'SEEDING':
-        await this.cancelSeeding(transfer);
-        break;
-        
-      case 'COMPLETED':
         if (this.watchedTransfers.has(id)) {
           await this.cancelSeeding(transfer);
+          this.watchedTransfers.delete(id);
+        }
+        break;
+
+      case 'COMPLETED':
+        // Transfer completed without seeding, just remove from watched list
+        if (this.watchedTransfers.has(id)) {
+          Logger.info('TransferMonitor', `Transfer completed: ${transfer.name}`);
           this.watchedTransfers.delete(id);
         }
         break;
@@ -817,17 +868,40 @@ class BackgroundService {
     
     if (magnetLinks.length === 0 && info.pageUrl) {
       try {
+        // Check if we can execute scripts on this tab
+        if (tab.url && (tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://') || tab.url.startsWith('edge://') || tab.url.startsWith('about:'))) {
+          Logger.debug('BackgroundService', 'Cannot extract from restricted page', { url: tab.url });
+          return magnetLinks;
+        }
+
         const [result] = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           func: () => {
-            const magnets = [];
-            const regex = /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"<>]*/gi;
-            const matches = document.body.innerHTML.match(regex) || [];
-            return matches;
+            try {
+              const magnets = new Set();
+              const regex = /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"<>]*/gi;
+
+              // Search in visible text content (more efficient)
+              const textContent = document.body.textContent || '';
+              const textMatches = textContent.match(regex) || [];
+              textMatches.forEach(m => magnets.add(m));
+
+              // Search in links
+              const links = document.querySelectorAll('a[href*="magnet:"]');
+              links.forEach(link => {
+                const matches = link.href.match(regex) || [];
+                matches.forEach(m => magnets.add(m));
+              });
+
+              return Array.from(magnets);
+            } catch (e) {
+              console.error('Magnet extraction error:', e);
+              return [];
+            }
           }
         });
-        
-        if (result?.result) {
+
+        if (result?.result && Array.isArray(result.result)) {
           magnetLinks.push(...result.result.filter(m => Validators.magnet(m).valid));
         }
       } catch (error) {

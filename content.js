@@ -3,6 +3,30 @@ class IconManager {
     this.icons = new Map();
     this.processing = new Set();
     this.styles = null;
+    this.cleanupInterval = null;
+    this.startPeriodicCleanup();
+  }
+
+  startPeriodicCleanup() {
+    // Clean up orphaned icons every 30 seconds
+    this.cleanupInterval = setInterval(() => {
+      this.cleanupOrphanedIcons();
+    }, 30000);
+  }
+
+  cleanupOrphanedIcons() {
+    let removed = 0;
+    this.icons.forEach((icon, hash) => {
+      // Check if icon is still in the DOM
+      if (icon && !document.body.contains(icon)) {
+        this.icons.delete(hash);
+        this.processing.delete(hash);
+        removed++;
+      }
+    });
+    if (removed > 0) {
+      console.debug(`[Put.io] Cleaned up ${removed} orphaned icons`);
+    }
   }
   
   injectStyles() {
@@ -260,10 +284,15 @@ class IconManager {
   }
   
   cleanup() {
+    if (this.cleanupInterval) {
+      clearInterval(this.cleanupInterval);
+      this.cleanupInterval = null;
+    }
+
     this.icons.forEach(icon => this.remove(icon));
     this.icons.clear();
     this.processing.clear();
-    
+
     if (this.styles?.parentNode) {
       this.styles.parentNode.removeChild(this.styles);
       this.styles = null;
@@ -277,7 +306,7 @@ class NotificationDisplay {
     this.queue = [];
     this.lastShown = 0;
     this.minInterval = 500;
-    this.maxQueueSize = 5;
+    this.maxQueueSize = 20; // Increased from 5 for bulk operations
   }
   
   show(message, type = 'info', duration = 2000) {
@@ -395,9 +424,19 @@ class MagnetScanner {
     this.iconManager = iconManager;
     this.observer = null;
     this.scanDebounced = this.debounce(this.scan.bind(this), 200);
+    this.mutationCount = 0;
+    this.lastScanTime = 0;
+    this.scanThrottleMs = 500; // Minimum time between scans
   }
   
   scan() {
+    const now = Date.now();
+    if (now - this.lastScanTime < this.scanThrottleMs) {
+      return; // Skip scan if called too frequently
+    }
+    this.lastScanTime = now;
+    this.mutationCount = 0;
+
     this.scanLinks();
     this.scanText();
   }
@@ -419,6 +458,11 @@ class MagnetScanner {
   }
   
   scanText() {
+    // Quick check if there are any magnets on the page first
+    if (!document.body.textContent.includes('magnet:?xt=urn:btih:')) {
+      return;
+    }
+
     const walker = document.createTreeWalker(
       document.body,
       NodeFilter.SHOW_TEXT,
@@ -427,35 +471,45 @@ class MagnetScanner {
           if (!node.textContent.includes('magnet:')) {
             return NodeFilter.FILTER_REJECT;
           }
-          
+
           const parent = node.parentNode;
-          if (parent.tagName === 'SCRIPT' || 
-              parent.tagName === 'STYLE' || 
-              parent.tagName === 'NOSCRIPT') {
+          if (parent.tagName === 'SCRIPT' ||
+              parent.tagName === 'STYLE' ||
+              parent.tagName === 'NOSCRIPT' ||
+              parent.classList?.contains('putio-icon') ||
+              parent.classList?.contains('putio-notification')) {
             return NodeFilter.FILTER_REJECT;
           }
-          
+
           return NodeFilter.FILTER_ACCEPT;
         }
       }
     );
-    
+
     const textNodes = [];
     let node;
+    let nodeCount = 0;
+    const maxNodes = 500; // Limit processing on very large pages
+
     while (node = walker.nextNode()) {
       textNodes.push(node);
+      nodeCount++;
+      if (nodeCount >= maxNodes) {
+        console.debug('[Put.io] Text scan limited to first 500 nodes');
+        break;
+      }
     }
-    
+
     textNodes.forEach(textNode => {
       if (!textNode.parentNode) return;
-      
+
       const matches = textNode.textContent.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"]*/gi);
       if (!matches) return;
-      
+
       matches.forEach(magnetLink => {
         const hash = this.extractHash(magnetLink);
         if (!hash || this.iconManager.has(hash)) return;
-        
+
         this.inject(textNode.parentNode, magnetLink, hash);
       });
     });
@@ -481,64 +535,82 @@ class MagnetScanner {
   
   async send(magnetLink, icon) {
     const hash = this.extractHash(magnetLink);
-    
-    if (!hash || !chrome.runtime?.id) return;
+
+    if (!hash) return;
+
+    // Check if extension context is valid
+    if (!chrome.runtime?.id) {
+      console.warn('[Put.io] Extension context invalid - may have been reloaded');
+      this.iconManager.setState(icon, 'error');
+      return;
+    }
+
     if (this.iconManager.isProcessing(hash)) return;
-    
+
     this.iconManager.startProcessing(hash);
-    
+
     let currentIcon = icon;
-    
+
     try {
       currentIcon = this.iconManager.setState(currentIcon, 'loading');
-      
+
       const response = await chrome.runtime.sendMessage({
         action: 'sendToPutio',
         magnetLink: magnetLink
       });
-      
+
       if (response && response.success) {
         currentIcon = this.iconManager.setState(currentIcon, 'success');
-        
+
         setTimeout(() => {
           this.iconManager.remove(currentIcon);
         }, 1000);
       } else {
         currentIcon = this.iconManager.setState(currentIcon, 'error');
-        
+
         setTimeout(() => {
           const newIcon = this.iconManager.create(hash);
-          
+
           newIcon.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
             this.send(magnetLink, newIcon);
           });
-          
+
           if (currentIcon.parentNode) {
             currentIcon.parentNode.replaceChild(newIcon, currentIcon);
           }
-          
+
           this.iconManager.set(hash, newIcon);
         }, 1500);
       }
     } catch (error) {
-      console.error('Failed to send magnet:', error);
+      // Check if error is due to extension reload
+      if (error.message && (error.message.includes('Extension context') ||
+                            error.message.includes('message port') ||
+                            error.message.includes('Receiving end does not exist'))) {
+        console.warn('[Put.io] Extension appears to have been reloaded');
+        this.iconManager.setState(currentIcon, 'error');
+        this.iconManager.stopProcessing(hash);
+        return;
+      }
+
+      console.error('[Put.io] Failed to send magnet:', error);
       currentIcon = this.iconManager.setState(currentIcon, 'error');
-      
+
       setTimeout(() => {
         const newIcon = this.iconManager.create(hash);
-        
+
         newIcon.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
           this.send(magnetLink, newIcon);
         });
-        
+
         if (currentIcon.parentNode) {
           currentIcon.parentNode.replaceChild(newIcon, currentIcon);
         }
-        
+
         this.iconManager.set(hash, newIcon);
       }, 1500);
     } finally {
@@ -548,14 +620,31 @@ class MagnetScanner {
   
   startObserving() {
     if (this.observer) return;
-    
+
     this.observer = new MutationObserver(mutations => {
+      this.mutationCount += mutations.length;
+
+      // If too many mutations too quickly, throttle more aggressively
+      if (this.mutationCount > 100) {
+        this.scanDebounced();
+        return;
+      }
+
       let shouldScan = false;
-      
+
       for (const mutation of mutations) {
         if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
           for (const node of mutation.addedNodes) {
+            // Skip our own elements
             if (node.nodeType === Node.ELEMENT_NODE) {
+              if (node.classList?.contains('putio-icon') ||
+                  node.classList?.contains('putio-notification') ||
+                  node.classList?.contains('putio-loading') ||
+                  node.classList?.contains('putio-success') ||
+                  node.classList?.contains('putio-error')) {
+                continue;
+              }
+
               if (this.containsMagnet(node)) {
                 shouldScan = true;
                 break;
@@ -570,12 +659,12 @@ class MagnetScanner {
         }
         if (shouldScan) break;
       }
-      
+
       if (shouldScan) {
         this.scanDebounced();
       }
     });
-    
+
     this.observer.observe(document.body, {
       childList: true,
       subtree: true
