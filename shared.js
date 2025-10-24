@@ -278,6 +278,11 @@ class Validators {
 }
 
 class Utils {
+  static duplicateCache = new Map();
+  static cacheMaxAge = 60000; // 1 minute cache
+  static lastStorageCheck = 0;
+  static storageCheckInterval = 30000; // Check storage every 30 seconds
+
   static extractMagnetHash(link) {
     const validation = Validators.magnet(link);
     return validation.valid ? validation.hash : null;
@@ -366,118 +371,191 @@ class Utils {
   
   static async isDuplicateMagnet(magnetHash) {
     if (!chrome.runtime?.id) return false;
-    
+
     if (!magnetHash || magnetHash.length !== 40) {
       throw new ExtensionError('Invalid magnet hash', 'INVALID_HASH');
     }
-    
+
+    // Check cache first
+    const cached = this.duplicateCache.get(magnetHash);
+    if (cached && Date.now() - cached.timestamp < this.cacheMaxAge) {
+      return cached.isDuplicate;
+    }
+
     try {
       const storage = await chrome.storage.local.get([
         CONFIG.STORAGE.KEYS.TRANSFERS,
         'retentionDays'
       ]);
-      
+
       const transfers = storage[CONFIG.STORAGE.KEYS.TRANSFERS] || {};
       const retentionDays = storage.retentionDays || CONFIG.STORAGE.RETENTION_DAYS;
       const expirationTime = retentionDays * 24 * 60 * 60 * 1000;
       const now = Date.now();
-      
+
+      let isDuplicate = false;
+
       if (transfers[magnetHash]) {
         const age = now - transfers[magnetHash].timestamp;
-        
+
         if (age < expirationTime) {
-          return true;
+          isDuplicate = true;
         } else {
           delete transfers[magnetHash];
-          await chrome.storage.local.set({ 
-            [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers 
+          await chrome.storage.local.set({
+            [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers
           });
         }
       }
-      
-      return false;
-      
+
+      // Update cache
+      this.duplicateCache.set(magnetHash, {
+        isDuplicate,
+        timestamp: now
+      });
+
+      // Periodically clean cache
+      if (this.duplicateCache.size > 1000) {
+        this.cleanDuplicateCache();
+      }
+
+      return isDuplicate;
+
     } catch (error) {
       Logger.error('Utils', 'Failed to check duplicate', error);
       return false;
     }
   }
+
+  static cleanDuplicateCache() {
+    const now = Date.now();
+    const toDelete = [];
+
+    this.duplicateCache.forEach((value, key) => {
+      if (now - value.timestamp > this.cacheMaxAge) {
+        toDelete.push(key);
+      }
+    });
+
+    toDelete.forEach(key => this.duplicateCache.delete(key));
+  }
   
   static async markMagnetSubmitted(magnetHash, source = 'unknown') {
     if (!chrome.runtime?.id) return false;
-    
+
     if (!magnetHash || magnetHash.length !== 40) {
       throw new ExtensionError('Invalid magnet hash', 'INVALID_HASH');
     }
-    
+
     try {
       const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.TRANSFERS]);
       const transfers = storage[CONFIG.STORAGE.KEYS.TRANSFERS] || {};
-      
+
       transfers[magnetHash] = {
         timestamp: Date.now(),
         source
       };
-      
+
+      // Invalidate cache for this hash
+      this.duplicateCache.delete(magnetHash);
+
       const transferCount = Object.keys(transfers).length;
-      
+
       if (transferCount > CONFIG.STORAGE.MAX_TRANSFERS) {
         const sorted = Object.entries(transfers)
           .sort((a, b) => a[1].timestamp - b[1].timestamp);
-        
+
         const toKeep = sorted.slice(-CONFIG.STORAGE.MAX_TRANSFERS);
         const newTransfers = Object.fromEntries(toKeep);
-        
-        await chrome.storage.local.set({ 
-          [CONFIG.STORAGE.KEYS.TRANSFERS]: newTransfers 
+
+        await chrome.storage.local.set({
+          [CONFIG.STORAGE.KEYS.TRANSFERS]: newTransfers
         });
+
+        Logger.info('Utils', `Trimmed transfers to ${CONFIG.STORAGE.MAX_TRANSFERS}`);
       } else {
-        await chrome.storage.local.set({ 
-          [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers 
+        await chrome.storage.local.set({
+          [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers
         });
       }
-      
+
+      // Check storage usage periodically
+      await this.checkStorageUsage();
+
       return true;
-      
+
     } catch (error) {
       Logger.error('Utils', 'Failed to mark magnet submitted', error);
       return false;
     }
   }
+
+  static async checkStorageUsage() {
+    const now = Date.now();
+    if (now - this.lastStorageCheck < this.storageCheckInterval) {
+      return; // Don't check too frequently
+    }
+
+    this.lastStorageCheck = now;
+
+    try {
+      const storage = await chrome.storage.local.get(null);
+      const size = new Blob([JSON.stringify(storage)]).size;
+      const maxSize = 5242880; // 5MB limit for chrome.storage.local
+      const usagePercent = (size / maxSize) * 100;
+
+      if (usagePercent > 90) {
+        Logger.warn('Utils', `Storage usage critical: ${usagePercent.toFixed(1)}% (${(size / 1024).toFixed(2)} KB)`);
+      } else if (usagePercent > 75) {
+        Logger.warn('Utils', `Storage usage high: ${usagePercent.toFixed(1)}% (${(size / 1024).toFixed(2)} KB)`);
+      }
+    } catch (error) {
+      Logger.error('Utils', 'Failed to check storage usage', error);
+    }
+  }
   
   static async cleanExpiredTransfers() {
     if (!chrome.runtime?.id) return 0;
-    
+
     try {
       const storage = await chrome.storage.local.get([
         CONFIG.STORAGE.KEYS.TRANSFERS,
         'retentionDays'
       ]);
-      
+
       const transfers = storage[CONFIG.STORAGE.KEYS.TRANSFERS] || {};
       const retentionDays = storage.retentionDays || CONFIG.STORAGE.RETENTION_DAYS;
       const expirationTime = retentionDays * 24 * 60 * 60 * 1000;
       const now = Date.now();
-      
+
       let cleanedCount = 0;
-      
+      const toDelete = [];
+
+      // Collect hashes to delete (more efficient than deleting in loop)
       for (const [hash, data] of Object.entries(transfers)) {
         if (now - data.timestamp > expirationTime) {
-          delete transfers[hash];
+          toDelete.push(hash);
           cleanedCount++;
         }
       }
-      
+
       if (cleanedCount > 0) {
-        await chrome.storage.local.set({ 
-          [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers 
+        // Delete in batch
+        toDelete.forEach(hash => {
+          delete transfers[hash];
+          // Clear from cache too
+          this.duplicateCache.delete(hash);
         });
-        
+
+        await chrome.storage.local.set({
+          [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers
+        });
+
         Logger.info('Utils', `Cleaned ${cleanedCount} expired transfers`);
       }
-      
+
       return cleanedCount;
-      
+
     } catch (error) {
       Logger.error('Utils', 'Failed to clean expired transfers', error);
       return 0;

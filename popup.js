@@ -40,6 +40,14 @@ class Component {
       clearTimeout(this.autoSaveTimer);
       this.autoSaveTimer = null;
     }
+    if (this.storageInterval) {
+      clearInterval(this.storageInterval);
+      this.storageInterval = null;
+    }
+    if (this.statusInterval) {
+      clearInterval(this.statusInterval);
+      this.statusInterval = null;
+    }
     this.listeners.forEach(({ element, event, handler }) => {
       element.removeEventListener(event, handler);
     });
@@ -109,13 +117,14 @@ class SettingsComponent extends Component {
       statSeeding: this.$('#statSeeding'),
       statCancelled: this.$('#statCancelled')
     };
-    
+
     this.attachListeners();
     this.load();
-    
-    setInterval(() => this.updateStorageInfo(), 5000);
-    setInterval(() => this.updateAutoCancelStatus(), 5000);
-    
+
+    // Store interval IDs for cleanup
+    this.storageInterval = setInterval(() => this.updateStorageInfo(), 5000);
+    this.statusInterval = setInterval(() => this.updateAutoCancelStatus(), 5000);
+
     return this;
   }
   
@@ -291,28 +300,38 @@ class SettingsComponent extends Component {
   }
   
   async updateStorageInfo() {
+    if (this.isUpdatingStorage) return;
+    this.isUpdatingStorage = true;
+
     try {
       const response = await chrome.runtime.sendMessage({ action: 'getStorageInfo' });
-      
-      if (response.success) {
+
+      if (response && response.success) {
         const sizeKB = (response.size / 1024).toFixed(2);
         const sizeClass = response.size > 4500000 ? 'warning' : 'ok';
-        
-        this.elements.storageInfo.innerHTML = `
-          <span>Storage: ${sizeKB} KB (${response.items} items)</span>
-          <span class="storage-${sizeClass}">${response.size > 4500000 ? '⚠️' : '✅'}</span>
-        `;
+
+        if (this.elements.storageInfo) {
+          this.elements.storageInfo.innerHTML = `
+            <span>Storage: ${sizeKB} KB (${response.items} items)</span>
+            <span class="storage-${sizeClass}">${response.size > 4500000 ? '⚠️' : '✅'}</span>
+          `;
+        }
       }
     } catch (error) {
       Logger.error('Settings', 'Failed to get storage info', error);
+    } finally {
+      this.isUpdatingStorage = false;
     }
   }
   
   async updateAutoCancelStatus() {
+    if (this.isUpdatingStatus) return;
+    this.isUpdatingStatus = true;
+
     try {
       const response = await chrome.runtime.sendMessage({ action: 'getAutoCancelStatus' });
-      
-      if (response.success) {
+
+      if (response && response.success) {
         this.elements.autoCancel.checked = response.enabled;
         
         if (response.enabled) {
@@ -371,6 +390,8 @@ class SettingsComponent extends Component {
       }
     } catch (error) {
       Logger.error('Settings', 'Failed to get auto-cancel status', error);
+    } finally {
+      this.isUpdatingStatus = false;
     }
   }
   
@@ -449,17 +470,32 @@ class DomainsComponent extends Component {
   async addCurrentDomain() {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      
+
       if (!tab?.url) {
         this.state.notify('Cannot detect current domain', 'error');
         return;
       }
-      
+
+      // Check for special URLs that can't be whitelisted
+      if (tab.url.startsWith('chrome://') ||
+          tab.url.startsWith('chrome-extension://') ||
+          tab.url.startsWith('edge://') ||
+          tab.url.startsWith('about:') ||
+          tab.url.startsWith('file://')) {
+        this.state.notify('Cannot whitelist browser pages', 'error');
+        return;
+      }
+
       const url = new URL(tab.url);
       const domain = url.hostname.replace(/^www\./, '');
-      
+
+      if (!domain) {
+        this.state.notify('Invalid domain detected', 'error');
+        return;
+      }
+
       const validation = Validators.domain(domain);
-      
+
       if (!validation.valid) {
         this.state.notify('Invalid domain detected', 'error');
         return;
@@ -817,4 +853,13 @@ class PopupApp {
 document.addEventListener('DOMContentLoaded', () => {
   const app = new PopupApp();
   app.initialize();
+
+  // Cleanup on popup close
+  window.addEventListener('unload', () => {
+    Object.values(app.components).forEach(component => {
+      if (component && typeof component.destroy === 'function') {
+        component.destroy();
+      }
+    });
+  });
 });
