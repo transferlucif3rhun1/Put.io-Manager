@@ -56,20 +56,10 @@ const CONFIG = Object.freeze({
     URL: /^https?:\/\/(www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)$/,
     API_KEY: /^[A-Za-z0-9_\-]{10,}$/
   },
-  
-  UI: {
-    ANIMATION_DURATION: 150,
-    FADE_DURATION: 200,
-    SLIDE_DURATION: 150,
-    SPIN_DURATION: 600,
-    BOUNCE_DURATION: 200,
-    SHAKE_DURATION: 200
-  },
-  
+
   ALARMS: {
     TRANSFER_CHECK: 'checkTransfers',
-    CLEANUP: 'cleanup',
-    SYNC: 'sync'
+    CLEANUP: 'cleanup'
   },
   
   MESSAGES: {
