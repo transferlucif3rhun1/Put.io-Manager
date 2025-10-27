@@ -384,10 +384,17 @@ class TransferMonitor {
         break;
 
       case 'SEEDING':
-        if (this.watchedTransfers.has(id)) {
-          await this.cancelSeeding(transfer);
-          this.watchedTransfers.delete(id);
+        // Cancel ALL seeding transfers, not just watched ones
+        // This ensures we cancel torrents that are already 100% complete when monitoring starts
+        if (!this.watchedTransfers.has(id)) {
+          this.watchedTransfers.set(id, {
+            name: transfer.name,
+            timestamp: Date.now()
+          });
+          Logger.info('TransferMonitor', `Found already-seeding transfer: ${transfer.name}`);
         }
+        await this.cancelSeeding(transfer);
+        this.watchedTransfers.delete(id);
         break;
 
       case 'COMPLETED':
@@ -511,13 +518,16 @@ class NotificationService {
       
       for (const tab of tabs) {
         if (!tab.id) continue;
-        
+
         chrome.tabs.sendMessage(tab.id, {
           action: 'showNotification',
           message: String(message),
           type: String(type),
           duration: 2000
-        }).catch(() => {});
+        }).catch((error) => {
+          // Tab might not have content script loaded - this is expected and safe to ignore
+          Logger.debug('NotificationService', `Could not send notification to tab ${tab.id}:`, error.message);
+        });
       }
     } catch (error) {
       Logger.error('NotificationService', 'Tab messaging failed', error);
@@ -587,13 +597,16 @@ class NotificationService {
       
       for (const tab of tabs) {
         if (!tab.id) continue;
-        
+
         chrome.tabs.sendMessage(tab.id, {
           action: 'showNotification',
           message: String(message),
           type: String(type),
           duration: 2000
-        }).catch(() => {});
+        }).catch((error) => {
+          // Tab might not have content script loaded - this is expected and safe to ignore
+          Logger.debug('NotificationService', `Could not send notification to tab ${tab.id}:`, error.message);
+        });
       }
     } catch (error) {
       Logger.error('NotificationService', 'Tab messaging failed', error);
@@ -1142,7 +1155,10 @@ class BackgroundService {
         if (tab.id) {
           chrome.tabs.sendMessage(tab.id, {
             action: 'reloadWhitelist'
-          }).catch(() => {});
+          }).catch((error) => {
+            // Tab might not have content script loaded - this is expected and safe to ignore
+            Logger.debug('BackgroundService', `Could not reload whitelist in tab ${tab.id}:`, error.message);
+          });
         }
       });
     });

@@ -635,31 +635,31 @@ class DomainsComponent extends Component {
     }
   }
   
-  handlePaste() {
+  async handlePaste() {
     const text = this.elements.input.value;
     const delimiters = /[\n,;|\s]+/;
-    
+
     if (delimiters.test(text)) {
       const domains = text.split(delimiters).filter(d => d.trim());
       let added = 0;
-      
+
       domains.forEach(domain => {
         const validation = Validators.domain(domain);
         if (validation.valid && !this.domains.has(validation.normalized)) {
           this.domains.add(validation.normalized);
-          
+
           if (this.domains.size === 1) {
             this.elements.tags.innerHTML = '';
           }
-          
+
           this.createTag(validation.normalized);
           added++;
         }
       });
-      
+
       if (added > 0) {
         this.elements.input.value = '';
-        this.save();
+        await this.save();
         this.state.notify(`Added ${added} domain${added !== 1 ? 's' : ''}`, 'success');
         this.updateCount();
       }
@@ -813,7 +813,10 @@ class PopupApp {
           action: 'notify',
           message: msg,
           type: type || 'info'
-        }).catch(() => {});
+        }).catch((error) => {
+          // Log if message sending fails
+          console.warn('Failed to send notification to background:', error.message);
+        });
       },
       set: (key, value) => {
         const keys = key.split('.');

@@ -532,7 +532,25 @@ class MagnetScanner {
     
     this.iconManager.set(hash, icon);
   }
-  
+
+  recreateIconWithRetry(hash, magnetLink, currentIcon) {
+    setTimeout(() => {
+      const newIcon = this.iconManager.create(hash);
+
+      newIcon.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.send(magnetLink, newIcon);
+      });
+
+      if (currentIcon.parentNode) {
+        currentIcon.parentNode.replaceChild(newIcon, currentIcon);
+      }
+
+      this.iconManager.set(hash, newIcon);
+    }, 1500);
+  }
+
   async send(magnetLink, icon) {
     const hash = this.extractHash(magnetLink);
 
@@ -567,22 +585,7 @@ class MagnetScanner {
         }, 1000);
       } else {
         currentIcon = this.iconManager.setState(currentIcon, 'error');
-
-        setTimeout(() => {
-          const newIcon = this.iconManager.create(hash);
-
-          newIcon.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            this.send(magnetLink, newIcon);
-          });
-
-          if (currentIcon.parentNode) {
-            currentIcon.parentNode.replaceChild(newIcon, currentIcon);
-          }
-
-          this.iconManager.set(hash, newIcon);
-        }, 1500);
+        this.recreateIconWithRetry(hash, magnetLink, currentIcon);
       }
     } catch (error) {
       // Check if error is due to extension reload
@@ -597,22 +600,7 @@ class MagnetScanner {
 
       console.error('[Put.io] Failed to send magnet:', error);
       currentIcon = this.iconManager.setState(currentIcon, 'error');
-
-      setTimeout(() => {
-        const newIcon = this.iconManager.create(hash);
-
-        newIcon.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          this.send(magnetLink, newIcon);
-        });
-
-        if (currentIcon.parentNode) {
-          currentIcon.parentNode.replaceChild(newIcon, currentIcon);
-        }
-
-        this.iconManager.set(hash, newIcon);
-      }, 1500);
+      this.recreateIconWithRetry(hash, magnetLink, currentIcon);
     } finally {
       this.iconManager.stopProcessing(hash);
     }
