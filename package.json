@@ -1,0 +1,12 @@
+{
+  "name": "put.io-manager",
+  "version": "2.0.0",
+  "description": "Put.io Transfer Manager Chrome Extension",
+  "main": "background.js",
+  "scripts": {
+    "lint": "node lint.js"
+  },
+  "devDependencies": {
+    "acorn": "^8.14.1"
+  }
+}

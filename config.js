@@ -10,22 +10,32 @@ const CONFIG = Object.freeze({
       TRANSFERS_CANCEL: '/transfers/cancel'
     }
   },
-  
+
   STORAGE: {
     MAX_LOGS: 500,
     MAX_TRANSFERS: 1000,
     RETENTION_DAYS: 7,
+    MAX_FORENSIC_EVENTS: 300,
     KEYS: {
       API_KEY: 'putioApiKey',
-      SETTINGS: 'settings',
-      DOMAINS: 'whitelistedDomains',
+      HISTORY: 'putio_history',
+      SETTINGS: 'putio_settings',
+      DOMAINS: 'putio_domains',
       TRANSFERS: 'transfers',
       WATCHED: 'watchedTransfers',
       LOGS: 'logs',
-      AUTO_CANCEL: 'autoCancelSeeding'
+      IDENTITY_REGISTRY: 'putio_identity_registry',
+      URL_LINKS: 'putio_url_links',
+      FORENSIC_EVENTS: 'putio_forensic_events'
     }
   },
   
+  // Schema version for migrations
+  SCHEMA: {
+    VERSION: 2,
+    KEY: '_schemaVersion'
+  },
+
   TIMERS: {
     NOTIFICATION_DURATION: 2000,
     ICON_REMOVAL_DELAY: 1000,
@@ -34,9 +44,10 @@ const CONFIG = Object.freeze({
     TRANSFER_CHECK_FAST: 5000,
     TRANSFER_CHECK_SLOW: 10000,
     STORAGE_PERSIST_DELAY: 1000,
-    STATUS_UPDATE_INTERVAL: 5000
+    STATUS_UPDATE_INTERVAL: 5000,
+    POPUP_REFRESH_INTERVAL: 15000  // Increased from 5s to 15s
   },
-  
+
   LIMITS: {
     MAX_CONCURRENT_REQUESTS: 3,
     MAX_DOMAIN_LENGTH: 253,
@@ -45,23 +56,70 @@ const CONFIG = Object.freeze({
     MIN_RETENTION_DAYS: 1,
     MAX_RETENTION_DAYS: 30,
     MAX_URL_LENGTH: 2048,
-    PAGE_FETCH_SIZE: 3145728
+    PAGE_FETCH_SIZE: 3145728,
+    HISTORY_ITEMS: 100 // Maximum history entries to prevent unbounded growth
   },
-  
+
   REGEX: {
-    MAGNET: /^magnet:\?xt=urn:btih:[a-f0-9]{40}(&[a-z]+=[^&]+)*$/i,
-    MAGNET_EXTRACT: /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"<>]*/gi,
-    MAGNET_HASH: /xt=urn:btih:([a-f0-9]{40})/i,
+    MAGNET: /^magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}/i,
+    MAGNET_EXTRACT: /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"']*/gi,
+    HASH: /[a-fA-F0-9]{40}/,
+    YT_DL_SUPPORTED: /(youtube|youtu\.be|twitch\.tv|vimeo\.com|soundcloud\.com|mixcloud\.com|dailymotion\.com|tiktok\.com|facebook\.com|instagram\.com|twitter\.com|x\.com|bandcamp\.com|deviantart\.com|bbc\.co\.uk)/i,
     DOMAIN: /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/,
-    URL: /^https?:\/\/(www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)$/,
     API_KEY: /^[A-Za-z0-9_\-]{10,}$/
   },
 
+  // Common YTDL supported domains for "Direct Send" decision
+  // Note: Domains are deduplicated and sorted for maintainability
+  YTDL_DOMAINS: [
+    'adultswim.com', 'archive.org', 'arte.tv', 'audioboom.com', 'audiomack.com',
+    'bandcamp.com', 'bbc.co.uk', 'bilibili.com', 'biqle.ru', 'bitchute.com',
+    'blogger.com', 'box.com', 'break.com', 'brightcove.com', 'buzzfeed.com',
+    'cbs.com', 'cbssports.com', 'cctv.com', 'cloudy.ec', 'clubic.com',
+    'comedycentral.com', 'coub.com', 'cracked.com', 'crunchyroll.com',
+    'culturebox.francetvinfo.fr', 'dailymail.co.uk', 'dailymotion.com',
+    'deviantart.com', 'discovery.com', 'dropbox.com', 'dump.com',
+    'ebaumsworld.com', 'engadget.com', 'escapistmagazine.com', 'espn.com', 'extremetube.com',
+    'facebook.com', 'flickr.com', 'foxnews.com', 'foxsports.com', 'francetvinfo.fr',
+    'funnyordie.com', 'gamespot.com', 'gamotrailers.com', 'gfycat.com',
+    'giphy.com', 'godtube.com', 'google.com/drive', 'googledrive.com',
+    'hbo.com', 'hearthis.at', 'heavy-r.com', 'hypem.com',
+    'ign.com', 'imdb.com', 'imgur.com', 'ina.fr', 'instagram.com', 'internetarchive.org',
+    'itv.com', 'jamendo.com',
+    'kaltura.com', 'khanacademy.org', 'kickstarter.com',
+    'libsyn.com', 'liveleak.com', 'livestream.com', 'lynda.com',
+    'magentamusik.de', 'metacafe.com', 'mixcloud.com', 'mlb.com',
+    'motherless.com', 'mtv.com', 'myspace.com', 'myvidster.com',
+    'nba.com', 'nbc.com', 'nbcnews.com', 'nbcsports.com', 'ndtv.com',
+    'newgrounds.com', 'nfl.com', 'nhl.com', 'nick.com', 'nintendo.com',
+    'npr.org', 'nytimes.com',
+    'odnoklassniki.ru', 'ok.ru', 'onedrive.live.com', 'ora.tv',
+    'pbs.org', 'periscope.tv', 'pinkbike.com', 'pladform.ru', 'play.fm',
+    'plays.tv', 'podbean.com', 'pornhub.com',
+    'redtube.com', 'reverbnation.com', 'roosterteeth.com', 'rte.ie', 'rutube.ru', 'ruv.is',
+    'schooloftap.com', 'screencast.com', 'seeker.com', 'slideshare.net',
+    'soundcloud.com', 'soundgasm.net', 'spankwire.com', 'spiegel.de',
+    'sport5.co.il', 'srgssr.ch', 'streamable.com', 'streamcloud.eu', 'sunporno.com',
+    'teamcoco.com', 'ted.com', 'theonion.com', 'theplatform.com',
+    'thisoldhouse.com', 'thisvid.com', 'tiktok.com', 'tmz.com',
+    'traileraddict.com', 'trending.com', 'tube8.com', 'tumblr.com', 'tunein.com',
+    'twitch.tv', 'twitter.com',
+    'udemy.com', 'urort.no', 'ustream.tv',
+    'vbox7.com', 'veoh.com', 'vevo.com', 'vice.com', 'viddler.com',
+    'videodetective.com', 'videfyme.com', 'vimeo.com', 'vine.co', 'vk.com',
+    'voanews.com', 'vrt.be',
+    'washingtonpost.com', 'wat.tv', 'wimp.com', 'worldstarhiphop.com', 'wsj.com',
+    'x.com', 'xboxclips.com', 'xhamster.com', 'xnxx.com', 'xtube.com', 'xvideos.com',
+    'yahoo.com', 'yandex.ru', 'youku.com', 'youtube.com', 'youtu.be', 'youporn.com',
+    'zdf.de'
+  ],
+
   ALARMS: {
     TRANSFER_CHECK: 'checkTransfers',
-    CLEANUP: 'cleanup'
+    CLEANUP: 'cleanup',
+    PERIODIC_CLEANUP: 'periodicCleanup'
   },
-  
+
   MESSAGES: {
     SUCCESS: {
       SENT: 'Sent successfully',
@@ -88,7 +146,31 @@ const CONFIG = Object.freeze({
       NO_MAGNETS: 'No magnet links found'
     }
   },
-  
+
+  RESULTS: {
+    ACCEPTED: 'accepted',
+    ACCEPTED_PARTIAL: 'accepted_partial',
+    DUPLICATE: 'duplicate',
+    DUPLICATE_ALL: 'duplicate_all',
+    IN_FLIGHT: 'in_flight',
+    ERROR: 'error'
+  },
+
+  DEFAULTS: {
+    SETTINGS: {
+      autoCancel: false,
+      retentionDays: 7,
+      watchedTransfers: {},
+      autoCancelStats: {
+        total: 0,
+        completed: 0,
+        seeding: 0,
+        cancelled: 0,
+        lastCheck: 0
+      }
+    }
+  },
+
   HTTP_STATUS: {
     OK: 200,
     BAD_REQUEST: 400,
@@ -100,6 +182,28 @@ const CONFIG = Object.freeze({
     TIMEOUT: 408
   }
 });
+
+// Configuration validation
+(function validateConfig() {
+  const errors = [];
+  
+  // Validate API settings
+  if (!CONFIG.API.BASE_URL) errors.push('API.BASE_URL is required');
+  if (CONFIG.API.TIMEOUT < 1000) errors.push('API.TIMEOUT should be at least 1000ms');
+  
+  // Validate limits
+  if (CONFIG.LIMITS.MAX_CONCURRENT_REQUESTS < 1) errors.push('MAX_CONCURRENT_REQUESTS must be at least 1');
+  if (CONFIG.LIMITS.HISTORY_ITEMS < 10) errors.push('HISTORY_ITEMS must be at least 10');
+  
+  // Validate storage keys
+  Object.values(CONFIG.STORAGE.KEYS).forEach(key => {
+    if (!key || typeof key !== 'string') errors.push('Invalid storage key');
+  });
+  
+  if (errors.length > 0) {
+    console.error('Configuration validation failed:', errors);
+  }
+})();
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = CONFIG;

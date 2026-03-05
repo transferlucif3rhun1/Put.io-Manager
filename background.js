@@ -1,64 +1,74 @@
-importScripts('config.js', 'shared.js');
+importScripts('config.js', 'constants.js', 'shared.js', 'state.js', 'smart_handler.js');
+
+// --- Global Services Container ---
+const Services = {
+  api: null,
+  notifications: null,
+  fetcher: null,
+  monitor: null,
+  state: null,
+  smartHandler: null,
+  initialized: false // Track initialization state
+};
+
+// --- Service Classes ---
 
 class APIService {
   constructor() {
     this.activeRequests = new Set();
     this.requestQueue = [];
-    this.retryDelays = [1000, 2000, 4000];
-    this.abortControllers = new Map();
-    this.isShuttingDown = false;
+    this.circuitBreaker = new CircuitBreaker({
+      failureThreshold: 5,
+      resetTimeout: 60000
+    });
   }
 
   async request(endpoint, options = {}) {
-    if (this.isShuttingDown) {
-      throw new ExtensionError('Service is shutting down', 'SHUTDOWN');
-    }
+    return this.circuitBreaker.execute(async () => {
+      const apiKey = Services.state.getApiKey();
 
-    const apiKey = await this.getApiKey();
+      if (!apiKey) {
+        throw new ExtensionError(CONFIG.MESSAGES.ERROR.API_KEY_REQUIRED, 'AUTH_ERROR');
+      }
 
-    if (!apiKey) {
-      throw new ExtensionError(
-        CONFIG.MESSAGES.ERROR.API_KEY_REQUIRED,
-        'AUTH_ERROR'
-      );
-    }
-
-    await this.waitForSlot();
-    const requestId = this.generateRequestId();
-
-    try {
+      await this.waitForSlot();
+      const requestId = this.generateRequestId();
       this.activeRequests.add(requestId);
 
-      const url = this.buildUrl(endpoint, apiKey);
-      const response = await this.executeRequest(url, requestId, {
-        ...options,
-        headers: {
-          'Accept': 'application/json',
-          ...options.headers
+      try {
+        const url = this.buildUrl(endpoint, apiKey);
+
+        const response = await Utils.fetchWithRetry(url, {
+          ...options,
+          headers: {
+            'Accept': 'application/json',
+            ...options.headers
+          }
+        }, {
+          maxAttempts: CONFIG.API.RETRY_ATTEMPTS,
+          baseDelay: CONFIG.API.RETRY_DELAY,
+          timeout: CONFIG.API.TIMEOUT
+        });
+
+        if (!response.ok) {
+          await this.handleErrorResponse(response, endpoint);
         }
-      });
 
-      if (!response.ok) {
-        await this.handleErrorResponse(response, endpoint);
+        const data = await response.json();
+
+        if (data.status === 'ERROR') {
+          throw new ExtensionError(
+            data.error_message || 'API request failed',
+            'API_ERROR',
+            { endpoint, response: data }
+          );
+        }
+        return data;
+      } finally {
+        this.activeRequests.delete(requestId);
+        this.processQueue();
       }
-
-      const data = await response.json();
-
-      if (data.status === 'ERROR') {
-        throw new ExtensionError(
-          data.error_message || 'API request failed',
-          'API_ERROR',
-          { endpoint, response: data }
-        );
-      }
-
-      return data;
-
-    } finally {
-      this.activeRequests.delete(requestId);
-      this.abortControllers.delete(requestId);
-      this.processQueue();
-    }
+    });
   }
 
   buildUrl(endpoint, apiKey) {
@@ -67,75 +77,11 @@ class APIService {
     return url.toString();
   }
 
-  async executeRequest(url, requestId, options, attempt = 1) {
-    const controller = new AbortController();
-    this.abortControllers.set(requestId, controller);
-
-    const timeoutId = setTimeout(
-      () => controller.abort(),
-      CONFIG.API.TIMEOUT
-    );
-
-    try {
-      const response = await fetch(url, {
-        ...options,
-        signal: controller.signal
-      });
-
-      clearTimeout(timeoutId);
-      return response;
-
-    } catch (error) {
-      clearTimeout(timeoutId);
-
-      if (error.name === 'AbortError') {
-        if (this.isShuttingDown) {
-          throw new ExtensionError('Request aborted due to shutdown', 'SHUTDOWN');
-        }
-
-        if (attempt < this.retryDelays.length + 1) {
-          const delay = this.retryDelays[attempt - 1];
-          Logger.warn('APIService', `Request timeout, retrying in ${delay}ms (attempt ${attempt})`, { url });
-          await new Promise(resolve => setTimeout(resolve, delay));
-          return this.executeRequest(url, requestId, options, attempt + 1);
-        }
-
-        throw new ExtensionError(
-          CONFIG.MESSAGES.ERROR.TIMEOUT,
-          'TIMEOUT',
-          { url, attempts: attempt }
-        );
-      }
-
-      if (attempt < this.retryDelays.length + 1 && this.isRetryableError(error)) {
-        const delay = this.retryDelays[attempt - 1];
-        Logger.warn('APIService', `Network error, retrying in ${delay}ms (attempt ${attempt})`, { url, error: error.message });
-        await new Promise(resolve => setTimeout(resolve, delay));
-        return this.executeRequest(url, requestId, options, attempt + 1);
-      }
-
-      throw new ExtensionError(
-        CONFIG.MESSAGES.ERROR.NETWORK_ERROR,
-        'NETWORK_ERROR',
-        { url, error: error.message, attempts: attempt }
-      );
-    }
-  }
-
-  isRetryableError(error) {
-    return error.message.includes('Failed to fetch') ||
-           error.message.includes('Network request failed') ||
-           error.message.includes('ERR_CONNECTION') ||
-           error.message.includes('ERR_NETWORK');
-  }
-
   async handleErrorResponse(response, endpoint) {
     let errorData = {};
     let errorText = '';
-
     try {
       const contentType = response.headers.get('content-type') || '';
-
       if (contentType.includes('application/json')) {
         errorData = await response.json();
         errorText = errorData.error_message || '';
@@ -143,35 +89,28 @@ class APIService {
         errorText = await response.text();
         errorText = errorText.substring(0, 200);
       }
-    } catch (e) {
-      Logger.debug('APIService', 'Failed to parse error response', e);
-    }
+    } catch (e) { }
 
-    const errorMessages = {
-      [CONFIG.HTTP_STATUS.UNAUTHORIZED]: CONFIG.MESSAGES.ERROR.API_KEY_INVALID,
-      [CONFIG.HTTP_STATUS.FORBIDDEN]: CONFIG.MESSAGES.ERROR.API_KEY_INVALID,
-      [CONFIG.HTTP_STATUS.RATE_LIMIT]: 'Rate limit exceeded. Please wait and try again.',
-      [CONFIG.HTTP_STATUS.SERVER_ERROR]: 'Put.io server error. Please try again later.'
-    };
-
-    const message = errorData.error_message ||
-                   errorMessages[response.status] ||
-                   errorText ||
-                   `HTTP ${response.status} error`;
-
+    const message = errorData.error_message || `HTTP ${response.status} error`;
     throw new ExtensionError(message, 'API_ERROR', {
       status: response.status,
       endpoint,
-      response: errorData,
-      statusText: response.statusText
+      response: errorData
     });
   }
 
   async waitForSlot() {
+    const MAX_QUEUE_SIZE = 20;
+    
+    if (this.requestQueue.length >= MAX_QUEUE_SIZE) {
+      throw new ExtensionError(
+        'Too many pending requests. Please try again later.',
+        'QUEUE_FULL'
+      );
+    }
+    
     while (this.activeRequests.size >= CONFIG.LIMITS.MAX_CONCURRENT_REQUESTS) {
-      await new Promise(resolve => {
-        this.requestQueue.push(resolve);
-      });
+      await new Promise(resolve => this.requestQueue.push(resolve));
     }
   }
 
@@ -180,60 +119,16 @@ class APIService {
     if (resolve) resolve();
   }
 
-  async getApiKey() {
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.API_KEY]);
-    const apiKey = storage[CONFIG.STORAGE.KEYS.API_KEY];
-
-    if (apiKey) {
-      return apiKey.trim();
-    }
-
-    return null;
-  }
-
   generateRequestId() {
-    return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  }
-
-  async shutdown() {
-    Logger.info('APIService', 'Shutting down, aborting active requests');
-    this.isShuttingDown = true;
-
-    // Abort all active requests
-    this.abortControllers.forEach((controller, requestId) => {
-      try {
-        controller.abort();
-      } catch (error) {
-        Logger.debug('APIService', 'Failed to abort request', { requestId });
-      }
-    });
-
-    this.abortControllers.clear();
-    this.activeRequests.clear();
-    this.requestQueue = [];
+    return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
   }
 
   async sendMagnet(magnetLink) {
-    const validation = Validators.magnet(magnetLink);
-
-    if (!validation.valid) {
-      throw new ExtensionError(
-        CONFIG.MESSAGES.ERROR.MAGNET_INVALID,
-        'VALIDATION_ERROR',
-        { error: validation.error }
-      );
-    }
-
-    const response = await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_ADD, {
+    return await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_ADD, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        url: magnetLink,
-        save_parent_id: '0'
-      }).toString()
+      body: new URLSearchParams({ url: magnetLink, save_parent_id: '0' }).toString()
     });
-
-    return response;
   }
 
   async getTransfers() {
@@ -242,15 +137,31 @@ class APIService {
   }
 
   async cancelTransfer(transferId) {
-    const response = await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_CANCEL, {
+    return await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_CANCEL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        transfer_ids: String(transferId)
-      }).toString()
+      body: new URLSearchParams({ transfer_ids: String(transferId) }).toString()
     });
-
-    return response;
+  }
+  
+  /**
+   * Batch cancel multiple transfers
+   */
+  async batchCancelTransfers(transferIds) {
+    if (!transferIds || transferIds.length === 0) return { success: true, cancelled: 0 };
+    
+    return await this.request(CONFIG.API.ENDPOINTS.TRANSFERS_CANCEL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ transfer_ids: transferIds.join(',') }).toString()
+    });
+  }
+  
+  /**
+   * Get circuit breaker state for health checks
+   */
+  getCircuitBreakerState() {
+    return this.circuitBreaker.getState();
   }
 }
 
@@ -258,912 +169,536 @@ class TransferMonitor {
   constructor(api, notifications) {
     this.api = api;
     this.notifications = notifications;
-    this.watchedTransfers = new Map();
-    this.isActive = false;
     this.consecutiveErrors = 0;
-    this.stats = {
-      total: 0,
-      completed: 0,
-      seeding: 0,
-      cancelled: 0,
-      lastCheck: null
-    };
+    this.isChecking = false;
+    this.errorBackoff = CONFIG.TIMERS.TRANSFER_CHECK_SLOW;
   }
-  
+
   async start() {
-    if (this.isActive) return;
-
-    this.isActive = true;
-    this.consecutiveErrors = 0;
-    await this.loadWatchedTransfers();
-    await this.loadStats();
-    await this.check();
-
-    chrome.alarms.create(CONFIG.ALARMS.TRANSFER_CHECK, {
-      periodInMinutes: CONFIG.TIMERS.TRANSFER_CHECK_SLOW / 60000
-    });
-
-    Logger.info('TransferMonitor', 'Started monitoring');
+    const alarm = await chrome.alarms.get(CONFIG.ALARMS.TRANSFER_CHECK);
+    if (!alarm) {
+      chrome.alarms.create(CONFIG.ALARMS.TRANSFERS_CHECK, {
+        periodInMinutes: CONFIG.TIMERS.TRANSFER_CHECK_SLOW / 60000
+      });
+    }
   }
-  
+
   async stop() {
-    this.isActive = false;
-    this.consecutiveErrors = 0;
-    this.watchedTransfers.clear();
-    this.stats = {
-      total: 0,
-      completed: 0,
-      seeding: 0,
-      cancelled: 0,
-      lastCheck: null
-    };
-
     await chrome.alarms.clear(CONFIG.ALARMS.TRANSFER_CHECK);
-    await chrome.storage.local.set({
-      [CONFIG.STORAGE.KEYS.WATCHED]: {},
-      'autoCancelStats': this.stats
-    });
-
-    Logger.info('TransferMonitor', 'Stopped monitoring');
+    this.isChecking = false;
   }
-  
+
   async check() {
-    if (!this.isActive) return;
+    if (this.isChecking) return;
+    this.isChecking = true;
 
     try {
       const transfers = await this.api.getTransfers();
       let hasFinishing = false;
+      const settings = Services.state.getSettings();
+      const stats = settings.autoCancelStats;
+      const watched = settings.watchedTransfers;
 
-      this.stats.total = transfers.length;
-      this.stats.completed = 0;
-      this.stats.seeding = 0;
+      stats.total = transfers.length;
+      stats.completed = 0;
+      stats.seeding = 0;
 
       for (const transfer of transfers) {
-        if (transfer.status === 'COMPLETED') {
-          this.stats.completed++;
-        } else if (transfer.status === 'SEEDING') {
-          this.stats.seeding++;
-        } else if (transfer.status === 'FINISHING') {
-          hasFinishing = true;
-        }
+        if (transfer.status === 'COMPLETED') stats.completed++;
+        else if (transfer.status === 'SEEDING') stats.seeding++;
+        else if (transfer.status === 'FINISHING') hasFinishing = true;
 
-        await this.processTransfer(transfer);
+        await this.processTransfer(transfer, watched);
       }
 
-      this.stats.lastCheck = Date.now();
+      stats.lastCheck = Date.now();
       this.consecutiveErrors = 0;
-      await this.saveWatchedTransfers();
-      await this.saveStats();
-      await this.updateCheckInterval(hasFinishing);
+      
+      // Reset backoff on success
+      this.errorBackoff = CONFIG.TIMERS.TRANSFER_CHECK_SLOW;
+      
+      await Services.state.updateSettings({ watchedTransfers: watched, autoCancelStats: stats });
+      await this.updateCheckInterval(hasFinishing, false);
 
     } catch (error) {
       this.consecutiveErrors = (this.consecutiveErrors || 0) + 1;
-      Logger.error('TransferMonitor', `Check failed (${this.consecutiveErrors} consecutive errors)`, error);
-
-      if (this.consecutiveErrors >= 5) {
-        Logger.warn('TransferMonitor', 'Too many consecutive errors, pausing for 5 minutes');
-        await this.notifications.sendSilent(
-          'Transfer monitoring paused due to repeated errors. Will retry in 5 minutes.',
-          'warning'
+      Logger.error('Monitor', 'Check failed', error);
+      
+      // Exponential backoff on error, max 5 minutes
+      this.errorBackoff = Math.min(this.errorBackoff * 2, 300000);
+      await this.updateCheckInterval(false, true);
+      
+      if (this.consecutiveErrors === 5) {
+        await Services.notifications.sendNotification(
+          'Transfer monitor encountered repeated errors. Will retry automatically.',
+          'error'
         );
-
-        // Pause monitoring but don't stop completely - retry after 5 minutes
-        this.isActive = false;
-        await chrome.alarms.clear(CONFIG.ALARMS.TRANSFER_CHECK);
-
-        setTimeout(async () => {
-          if (!this.isActive) {
-            Logger.info('TransferMonitor', 'Attempting to restart after error pause');
-            this.consecutiveErrors = 0;
-            this.isActive = true;
-            await this.check();
-            await chrome.alarms.create(CONFIG.ALARMS.TRANSFER_CHECK, {
-              periodInMinutes: CONFIG.TIMERS.TRANSFER_CHECK_SLOW / 60000
-            });
-          }
-        }, 300000); // 5 minutes
-      } else {
-        // Increase check interval when experiencing errors
-        await this.updateCheckInterval(false);
       }
+    } finally {
+      this.isChecking = false;
     }
   }
-  
-  async processTransfer(transfer) {
-    const id = String(transfer.id);
 
+  async processTransfer(transfer, watchedTransfers) {
+    const id = String(transfer.id);
     switch (transfer.status) {
       case 'FINISHING':
-        if (!this.watchedTransfers.has(id)) {
-          this.watchedTransfers.set(id, {
-            name: transfer.name,
-            timestamp: Date.now()
-          });
-          Logger.info('TransferMonitor', `Watching: ${transfer.name}`);
-        }
+        if (!watchedTransfers[id]) watchedTransfers[id] = { name: transfer.name, timestamp: Date.now() };
         break;
-
       case 'SEEDING':
-        // Cancel ALL seeding transfers, not just watched ones
-        // This ensures we cancel torrents that are already 100% complete when monitoring starts
-        if (!this.watchedTransfers.has(id)) {
-          this.watchedTransfers.set(id, {
-            name: transfer.name,
-            timestamp: Date.now()
-          });
-          Logger.info('TransferMonitor', `Found already-seeding transfer: ${transfer.name}`);
-        }
+        if (!watchedTransfers[id]) watchedTransfers[id] = { name: transfer.name, timestamp: Date.now() };
         await this.cancelSeeding(transfer);
-        this.watchedTransfers.delete(id);
+        delete watchedTransfers[id];
         break;
-
       case 'COMPLETED':
-        // Transfer completed without seeding, just remove from watched list
-        if (this.watchedTransfers.has(id)) {
-          Logger.info('TransferMonitor', `Transfer completed: ${transfer.name}`);
-          this.watchedTransfers.delete(id);
-        }
+        if (watchedTransfers[id]) delete watchedTransfers[id];
         break;
     }
   }
-  
+
   async cancelSeeding(transfer) {
     try {
       await this.api.cancelTransfer(transfer.id);
-      this.stats.cancelled++;
-      await this.saveStats();
-      await this.notifications.sendSilent(`Cancelled seeding: ${transfer.name}`, 'info');
+      const stats = Services.state.getSettings().autoCancelStats;
+      stats.cancelled++;
+      await Services.state.updateSettings({ autoCancelStats: stats });
       Logger.info('TransferMonitor', `Cancelled seeding: ${transfer.name}`);
-
+      await Services.notifications.sendNotification(`Auto-cancelled seeding: ${transfer.name}`, 'success');
     } catch (error) {
       Logger.error('TransferMonitor', `Failed to cancel: ${transfer.name}`, error);
+    }
+  }
 
-      if (error.code === 'AUTH_ERROR' || error.code === 'API_ERROR') {
-        Logger.warn('TransferMonitor', 'Authentication/API error during cancel, stopping monitor');
-        await this.stop();
-      }
+  async updateCheckInterval(hasFinishing, hasError) {
+    let interval;
+    
+    if (hasError) {
+      // Use backoff interval
+      interval = this.errorBackoff;
+    } else if (hasFinishing) {
+      interval = CONFIG.TIMERS.TRANSFER_CHECK_FAST;
+    } else {
+      interval = CONFIG.TIMERS.TRANSFER_CHECK_SLOW;
     }
-  }
-  
-  async updateCheckInterval(hasFinishing) {
-    const interval = hasFinishing ?
-      CONFIG.TIMERS.TRANSFER_CHECK_FAST :
-      CONFIG.TIMERS.TRANSFER_CHECK_SLOW;
     
-    await chrome.alarms.clear(CONFIG.ALARMS.TRANSFER_CHECK);
-    await chrome.alarms.create(CONFIG.ALARMS.TRANSFER_CHECK, {
-      periodInMinutes: interval / 60000
-    });
-  }
-  
-  async loadWatchedTransfers() {
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.WATCHED]);
-    const watched = storage[CONFIG.STORAGE.KEYS.WATCHED] || {};
-    
-    this.watchedTransfers = new Map(Object.entries(watched));
-  }
-  
-  async saveWatchedTransfers() {
-    const watched = Object.fromEntries(this.watchedTransfers);
-    
-    await chrome.storage.local.set({
-      [CONFIG.STORAGE.KEYS.WATCHED]: watched
-    });
-  }
-  
-  async loadStats() {
-    const storage = await chrome.storage.local.get(['autoCancelStats']);
-    if (storage.autoCancelStats) {
-      this.stats = { ...this.stats, ...storage.autoCancelStats };
-    }
-  }
-  
-  async saveStats() {
-    await chrome.storage.local.set({
-      'autoCancelStats': this.stats
-    });
-  }
-  
-  getStats() {
-    return this.stats;
+    await chrome.alarms.create(CONFIG.ALARMS.TRANSFER_CHECK, { periodInMinutes: interval / 60000 });
   }
 }
 
 class NotificationService {
   constructor() {
-    this.activeNotifications = new Map();
-    this.notificationCounter = 0;
     this.queue = [];
-    this.isProcessing = false;
-    this.lastSent = 0;
-    this.minInterval = 800;
-    this.batchWindow = 2000;
-    this.pendingBatch = new Map();
-    this.batchTimer = null;
+    this.activeNotifications = 0;
   }
-  
-  async broadcast(message, type = 'info', originTabId = null) {
-    if (!message) return;
-    
-    const key = `${type}-${message}`;
-    const now = Date.now();
-    
-    if (this.pendingBatch.has(key)) {
-      const existing = this.pendingBatch.get(key);
-      existing.count++;
-      existing.tabIds.add(originTabId);
+
+  async sendNotification(message, type = 'info', originTabId = null) {
+    if (this.activeNotifications >= CONFIG.LIMITS.MAX_NOTIFICATION_QUEUE) {
+      this.queue.push({ message, type, originTabId });
       return;
     }
-    
-    this.pendingBatch.set(key, {
-      message,
-      type,
-      tabIds: new Set([originTabId]),
-      count: 1,
-      timestamp: now
-    });
-    
-    if (this.batchTimer) {
-      clearTimeout(this.batchTimer);
-    }
-    
-    this.batchTimer = setTimeout(() => {
-      this.processBatch();
-    }, 300);
-  }
-  
-  async sendSilent(message, type = 'info', originTabId = null) {
-    try {
-      const tabs = await chrome.tabs.query({});
-      
-      for (const tab of tabs) {
-        if (!tab.id) continue;
 
-        chrome.tabs.sendMessage(tab.id, {
-          action: 'showNotification',
-          message: String(message),
-          type: String(type),
-          duration: 2000
-        }).catch((error) => {
-          // Tab might not have content script loaded - this is expected and safe to ignore
-          Logger.debug('NotificationService', `Could not send notification to tab ${tab.id}:`, error.message);
-        });
-      }
-    } catch (error) {
-      Logger.error('NotificationService', 'Tab messaging failed', error);
-    }
-  }
-  
-  async processBatch() {
-    this.batchTimer = null;
-    
-    if (this.pendingBatch.size === 0) return;
-    
-    const batch = Array.from(this.pendingBatch.values());
-    this.pendingBatch.clear();
-    
-    for (const item of batch) {
-      let displayMessage = item.message;
-      
-      if (item.count > 1) {
-        displayMessage = `${item.message} (×${item.count})`;
-      }
-      
-      await this.sendNotification(displayMessage, item.type, Array.from(item.tabIds)[0]);
-      
-      await new Promise(resolve => setTimeout(resolve, this.minInterval));
-    }
-  }
-  
-  async sendNotification(message, type, originTabId) {
-    const iconMap = {
-      success: '✅',
-      error: '❌',
-      warning: '⚠️',
-      info: 'ℹ️'
-    };
-    
-    const icon = iconMap[type] || '📢';
-    const notificationId = `putio-${Date.now()}-${++this.notificationCounter}`;
-    
+    this.activeNotifications++;
+    const notificationId = `putio-${Date.now()}`;
     try {
       await chrome.notifications.create(notificationId, {
-        type: 'basic',
-        iconUrl: 'icon.png',
-        title: 'Put.io Manager',
-        message: `${icon} ${message}`,
-        priority: type === 'error' ? 2 : 1,
-        requireInteraction: false,
-        silent: false
+        type: 'basic', iconUrl: 'icon.png', title: 'Put.io Manager',
+        message: message, priority: type === 'error' ? 2 : 1, silent: false
       });
-      
-      this.activeNotifications.set(notificationId, {
-        tabId: originTabId,
-        timestamp: Date.now(),
-        message,
-        type
-      });
-      
-      setTimeout(() => {
-        this.clearNotification(notificationId);
-      }, 4000);
-      
-    } catch (error) {
-      Logger.error('NotificationService', 'Chrome notification failed', error);
+    } catch (e) {
+      Logger.error('NotificationService', 'Failed to create notification', e);
     }
-    
-    try {
-      const tabs = await chrome.tabs.query({});
-      
-      for (const tab of tabs) {
-        if (!tab.id) continue;
 
-        chrome.tabs.sendMessage(tab.id, {
-          action: 'showNotification',
-          message: String(message),
-          type: String(type),
-          duration: 2000
-        }).catch((error) => {
-          // Tab might not have content script loaded - this is expected and safe to ignore
-          Logger.debug('NotificationService', `Could not send notification to tab ${tab.id}:`, error.message);
-        });
-      }
-    } catch (error) {
-      Logger.error('NotificationService', 'Tab messaging failed', error);
+    setTimeout(() => {
+      this.activeNotifications--;
+      this.processQueue();
+    }, CONFIG.TIMERS.NOTIFICATION_DURATION);
+
+    if (originTabId) this.sendToTab(originTabId, message, type);
+    else {
+      const tabs = await chrome.tabs.query({ active: true });
+      for (const tab of tabs) this.sendToTab(tab.id, message, type);
     }
-    
-    Logger.debug('NotificationService', 'Notification sent', {
-      message,
-      type,
-      originTabId
-    });
   }
-  
-  clearNotification(notificationId) {
-    chrome.notifications.clear(notificationId);
-    this.activeNotifications.delete(notificationId);
-  }
-  
-  clearAllNotifications() {
-    if (this.batchTimer) {
-      clearTimeout(this.batchTimer);
-      this.batchTimer = null;
+
+  processQueue() {
+    if (this.queue.length > 0 && this.activeNotifications < CONFIG.LIMITS.MAX_NOTIFICATION_QUEUE) {
+      const item = this.queue.shift();
+      this.sendNotification(item.message, item.type, item.originTabId);
     }
-    
-    this.pendingBatch.clear();
-    
-    this.activeNotifications.forEach((_, notificationId) => {
-      chrome.notifications.clear(notificationId);
-    });
-    this.activeNotifications.clear();
+  }
+
+  async sendToTab(tabId, message, type) {
+    try {
+      await chrome.tabs.sendMessage(tabId, { action: 'showNotification', message, type });
+    } catch (e) {
+      Logger.warn('NotificationService', `Could not send message to tab ${tabId}`, e.message);
+    }
   }
 }
 
-class PageFetcher {
-  async fetchPageContent(url) {
-    const validation = Validators.url(url);
-    
-    if (!validation.valid) {
-      throw new ExtensionError('Invalid URL', 'INVALID_URL');
-    }
-    
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), CONFIG.API.TIMEOUT);
-    
+// --- Periodic Cleanup ---
+
+const CLEANUP_ALARM = 'periodicCleanup';
+
+async function emitOperationPhase(phasePayload, tabId = null) {
+  const message = { action: 'operationPhase', ...phasePayload };
+
+  if (tabId) {
     try {
-      const response = await fetch(url, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
-      });
-      
-      clearTimeout(timeoutId);
-      
-      if (!response.ok) {
-        throw new ExtensionError(`HTTP ${response.status}`, 'HTTP_ERROR');
-      }
-      
-      const contentType = response.headers.get('content-type');
-      if (!contentType || !contentType.includes('text/html')) {
-        throw new ExtensionError('Not an HTML page', 'INVALID_CONTENT');
-      }
-      
-      const arrayBuffer = await response.arrayBuffer();
-      
-      if (arrayBuffer.byteLength > CONFIG.LIMITS.PAGE_FETCH_SIZE) {
-        throw new ExtensionError('Page too large', 'SIZE_LIMIT');
-      }
-      
-      const text = new TextDecoder('utf-8').decode(arrayBuffer);
-      return text;
-      
-    } catch (error) {
-      clearTimeout(timeoutId);
-      
-      if (error.name === 'AbortError') {
-        throw new ExtensionError('Request timeout', 'TIMEOUT');
-      }
-      
-      if (error instanceof ExtensionError) {
-        throw error;
-      }
-      
-      throw new ExtensionError('Failed to fetch page', 'FETCH_ERROR', {
-        original: error.message
-      });
+      await chrome.tabs.sendMessage(tabId, message);
+    } catch (e) {
+      // Tab may not have a content script; ignore.
     }
   }
-  
-  extractMagnetsFromHTML(html) {
-    const magnets = new Set();
-    const matches = html.match(CONFIG.REGEX.MAGNET_EXTRACT) || [];
-    
-    for (const match of matches) {
-      const validation = Validators.magnet(match);
-      if (validation.valid) {
-        magnets.add(match);
-      }
-    }
-    
-    return Array.from(magnets);
+
+  try {
+    await chrome.runtime.sendMessage(message);
+  } catch (e) {
+    // No popup/runtime listener currently connected.
   }
 }
 
-class BackgroundService {
-  constructor() {
-    this.api = new APIService();
-    this.notifications = new NotificationService();
-    this.monitor = new TransferMonitor(this.api, this.notifications);
-    this.fetcher = new PageFetcher();
-    this.initialized = false;
+function formatResultMessage(result) {
+  if (!result) return 'Unknown result';
+
+  switch (result.resultCode) {
+    case CONFIG.RESULTS.ACCEPTED_PARTIAL:
+      return `Added ${result.count || 0} items (${result.duplicateCount || 0} duplicates skipped)`;
+    case CONFIG.RESULTS.ACCEPTED:
+      return result.count > 1 ? `Added ${result.count} items` : CONFIG.MESSAGES.SUCCESS.SENT;
+    case CONFIG.RESULTS.DUPLICATE:
+      return 'Already added';
+    case CONFIG.RESULTS.DUPLICATE_ALL:
+      return 'All extracted items were already added';
+    case CONFIG.RESULTS.IN_FLIGHT:
+      return 'Already processing this item';
+    default:
+      return result.message || 'Request failed';
   }
+}
+
+async function performPeriodicCleanup() {
+  Logger.info('Background', 'Running periodic cleanup');
   
-  async initialize() {
-    if (this.initialized) return;
+  try {
+    // Check storage usage
+    const usage = await Utils.checkStorageUsage();
     
-    try {
-      Logger.info('BackgroundService', 'Initializing');
-      
-      await this.createContextMenus();
-      this.setupListeners();
-      await this.loadAutoCancelState();
-      this.startCleanupInterval();
-      
-      this.initialized = true;
-      Logger.info('BackgroundService', 'Initialized successfully');
-      
-    } catch (error) {
-      Logger.error('BackgroundService', 'Initialization failed', error);
+    // Clean expired transfers
+    const cleanedTransfers = await Utils.cleanExpiredTransfers();
+    const cleanedIdentities = await Utils.cleanExpiredIdentityRegistry();
+    
+    // Clean orphaned watched transfers (older than 24 hours)
+    const settings = Services.state.getSettings();
+    const watched = settings.watchedTransfers || {};
+    const now = Date.now();
+    const maxAge = 24 * 60 * 60 * 1000; // 24 hours
+    
+    let cleanedWatched = 0;
+    for (const [id, data] of Object.entries(watched)) {
+      if (now - data.timestamp > maxAge) {
+        delete watched[id];
+        cleanedWatched++;
+      }
     }
+    
+    if (cleanedWatched > 0) {
+      await Services.state.updateSettings({ watchedTransfers: watched });
+    }
+    
+    // Proactive cleanup if storage is high
+    if (usage && usage.usagePercent > 75) {
+      await Utils.proactiveCleanup();
+    }
+    
+    Logger.info('Background', `Cleanup complete: ${cleanedTransfers} transfers, ${cleanedIdentities} identities, ${cleanedWatched} watched`);
+    
+  } catch (error) {
+    Logger.error('Background', 'Periodic cleanup failed', error);
   }
-  
-  async createContextMenus() {
-    await chrome.contextMenus.removeAll();
-    
-    await chrome.contextMenus.create({
-      id: 'sendToPutio',
-      title: 'Send to Put.io',
-      contexts: ['link', 'selection', 'page'],
-      documentUrlPatterns: ['https://*/*', 'http://*/*']
-    });
-    
-    Logger.info('BackgroundService', 'Context menus created');
+}
+
+// --- Initialization ---
+
+let initializationPromise = null;
+
+async function initializeServices() {
+  // Prevent concurrent initialization
+  if (initializationPromise) {
+    return initializationPromise;
   }
-  
-  setupListeners() {
-    chrome.runtime.onInstalled.addListener(() => this.handleInstall());
-    chrome.runtime.onStartup.addListener(() => this.handleStartup());
-    chrome.contextMenus.onClicked.addListener((info, tab) => this.handleContextMenu(info, tab));
-    chrome.alarms.onAlarm.addListener((alarm) => this.handleAlarm(alarm));
-    
-    chrome.notifications.onClicked.addListener((notificationId) => {
-      this.notifications.clearNotification(notificationId);
-    });
-    
-    chrome.notifications.onClosed.addListener((notificationId) => {
-      this.notifications.activeNotifications.delete(notificationId);
-    });
-    
-    chrome.tabs.onRemoved.addListener((tabId) => {
-      const tabNotifications = Array.from(this.notifications.activeNotifications.entries())
-        .filter(([_, data]) => data.tabId === tabId);
+
+  // Already initialized
+  if (Services.initialized) {
+    return;
+  }
+
+  initializationPromise = (async () => {
+    try {
+      Services.state = new StateManager();
+      await Services.state.initialize();
       
-      tabNotifications.forEach(([notificationId, _]) => {
-        this.notifications.clearNotification(notificationId);
+      // Check for interrupted operations
+      const pendingState = await Utils.getProcessingState();
+      if (pendingState && Date.now() - pendingState.timestamp < 300000) {
+        Logger.info('Background', 'Found interrupted operation', pendingState);
+        // Create notification service early to notify
+        Services.notifications = new NotificationService();
+        await Services.notifications.sendNotification(
+          'Previous operation may have been interrupted. Please retry if needed.',
+          'warning'
+        );
+      }
+      await Utils.clearProcessingState();
+      
+      Services.api = new APIService();
+      Services.notifications = Services.notifications || new NotificationService();
+      Services.smartHandler = new SmartLinkHandler(Services.api);
+      Services.monitor = new TransferMonitor(Services.api, Services.notifications);
+      Services.initialized = true;
+
+      if (Services.state.getSettings().autoCancel) {
+        Services.monitor.start().catch(e => Logger.error('Background', 'Monitor start failed', e));
+      }
+      
+      // Setup periodic cleanup alarm
+      chrome.alarms.create(CLEANUP_ALARM, {
+        periodInMinutes: 60 // Every hour
       });
-    });
+      
+      Logger.info('Background', 'Services initialized successfully');
+    } catch (error) {
+      Logger.error('Background', 'Failed to initialize services', error);
+      throw error;
+    } finally {
+      initializationPromise = null;
+    }
+  })();
+
+  return initializationPromise;
+}
+
+// --- Health Check ---
+
+async function performHealthCheck() {
+  const health = {
+    status: 'healthy',
+    timestamp: Date.now(),
+    services: {
+      api: Services.api?.getCircuitBreakerState?.() || { state: 'unknown' },
+      monitor: Services.monitor?.isChecking ? 'checking' : 'idle',
+      storage: null
+    },
+    version: chrome.runtime.getManifest().version
+  };
+  
+  try {
+    const usage = await Utils.checkStorageUsage();
+    health.services.storage = {
+      usage: usage?.usagePercent || 0,
+      healthy: !usage || usage.usagePercent < 90
+    };
     
-    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-      this.handleMessage(request, sender)
-        .then(sendResponse)
-        .catch(error => {
-          Logger.error('BackgroundService', 'Message handler error', error);
-          sendResponse({
-            success: false,
-            error: error.message
+    if (usage && usage.usagePercent >= 90) {
+      health.status = 'degraded';
+    }
+  } catch (e) {
+    health.services.storage = { error: e.message };
+    health.status = 'degraded';
+  }
+  
+  if (health.services.api.state === 'OPEN') {
+    health.status = 'degraded';
+  }
+  
+  return health;
+}
+
+// 1. Installation
+chrome.runtime.onInstalled.addListener(async () => {
+  await initializeServices();
+  chrome.contextMenus.removeAll();
+  chrome.contextMenus.create({
+    id: 'sendToPutio', title: 'Send to Put.io',
+    contexts: ['link', 'selection', 'page'],
+    documentUrlPatterns: ['<all_urls>']
+  });
+});
+
+// 2. Startup
+chrome.runtime.onStartup.addListener(async () => await initializeServices());
+
+// 3. Messages
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  (async () => {
+    try {
+      if (!Services.initialized) await initializeServices();
+
+      switch (request.action) {
+        case 'sendToPutio':
+          if (!request.magnetLink) throw new Error('No link provided');
+          const operationId = request.operationId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const source = request.source || 'extension_msg';
+          const result = await Services.smartHandler.process(request.magnetLink, source, {
+            operationId,
+            onPhase: (phasePayload) => {
+              emitOperationPhase({
+                ...phasePayload,
+                input: request.magnetLink,
+                source
+              }, sender?.tab?.id);
+            }
           });
-        });
-      return true;
-    });
-  }
-  
-  async handleInstall() {
-    Logger.info('BackgroundService', 'Extension installed');
-    await this.initialize();
-  }
-  
-  async handleStartup() {
-    Logger.info('BackgroundService', 'Extension started');
-    await this.initialize();
-  }
-  
-  async handleAlarm(alarm) {
-    switch (alarm.name) {
-      case CONFIG.ALARMS.TRANSFER_CHECK:
-        await this.monitor.check();
-        break;
-        
-      case CONFIG.ALARMS.CLEANUP:
-        await Utils.cleanExpiredTransfers();
-        break;
-    }
-  }
-  
-  async handleContextMenu(info, tab) {
-    if (info.menuItemId !== 'sendToPutio' || !tab?.url) return;
-    
-    try {
-      const url = new URL(tab.url);
-      const isWhitelisted = await Utils.isDomainWhitelisted(url.hostname);
-      
-      if (!isWhitelisted) {
-        await this.notifications.broadcast(
-          CONFIG.MESSAGES.WARNING.NOT_WHITELISTED,
-          'warning',
-          tab.id
-        );
-        return;
+          return result;
+        case 'getStorageInfo':
+          const storage = await chrome.storage.local.get(null);
+          const size = new Blob([JSON.stringify(storage)]).size;
+          return { success: true, size, items: Object.keys(storage).length };
+        case 'toggleAutoCancel':
+          await Services.state.updateSettings({ autoCancel: request.enabled });
+          if (request.enabled) Services.monitor.start(); else Services.monitor.stop();
+          return { success: true, enabled: request.enabled };
+        case 'getAutoCancelStatus':
+          const s = Services.state.getSettings();
+          return { success: true, enabled: s.autoCancel, stats: s.autoCancelStats };
+        case 'getWhitelist':
+          return { success: true, domains: Services.state.getDomains() };
+        case 'updateWhitelist':
+          await Services.state.updateDomains(request.domains);
+          return { success: true, domains: request.domains };
+        case 'getLogs':
+          const logs = await Logger.getLogs();
+          return { success: true, logs };
+        case 'getForensicEvents':
+          const events = await Utils.getForensicEvents(request.limit || 80);
+          return { success: true, events };
+        case 'getHistory':
+          return { success: true, history: Services.state.getHistory() };
+        case 'updateSettings':
+          await Services.state.updateSettings(request.settings);
+          return { success: true, settings: Services.state.getSettings() };
+        case 'healthCheck':
+          const health = await performHealthCheck();
+          return { success: true, health };
+        case 'importData':
+          // Clear existing data
+          await chrome.storage.local.clear();
+          // Import new data
+          await chrome.storage.local.set(request.data);
+          // Re-initialize state
+          await Services.state.initialize();
+          return { success: true };
+        case 'exportData':
+          const exportData = await chrome.storage.local.get(null);
+          return { success: true, data: exportData };
+        case 'runCleanup':
+          await performPeriodicCleanup();
+          return { success: true };
+        default:
+          return { success: false, error: 'Unknown action' };
       }
-      
-      const magnetLinks = await this.extractMagnetLinks(info, tab);
-      
-      if (magnetLinks.length === 0) {
-        await this.notifications.broadcast(
-          CONFIG.MESSAGES.WARNING.NO_MAGNETS,
-          'warning',
-          tab.id
-        );
-        return;
-      }
-      
-      const results = await this.processMagnetLinks(magnetLinks);
-      await this.notifyResults(results, magnetLinks.length, tab.id);
-      
     } catch (error) {
-      Logger.error('BackgroundService', 'Context menu error', error);
-      await this.notifications.broadcast(
-        error.message || 'An error occurred',
-        'error',
-        tab.id
-      );
+      Logger.error('MessageHandler', 'Request failed', { action: request.action, error: error.message });
+      return { success: false, error: error.message };
     }
+  })().then(sendResponse);
+  return true;
+});
+
+// 4. Alarms
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === CONFIG.ALARMS.TRANSFER_CHECK) {
+    if (!Services.initialized) await initializeServices();
+    if (Services.state.getSettings().autoCancel) await Services.monitor.check();
   }
   
-  async extractMagnetLinks(info, tab) {
-    const magnetLinks = [];
-    
-    if (info.linkUrl) {
-      const magnet = Utils.extractMagnetFromUrl(info.linkUrl);
-      if (magnet) {
-        magnetLinks.push(magnet);
-        return [...new Set(magnetLinks)];
-      }
-      
-      const validation = Validators.url(info.linkUrl);
-      if (validation.valid && (validation.parsed.protocol === 'http:' || validation.parsed.protocol === 'https:')) {
-        try {
-          await this.notifications.sendSilent('Fetching page...', 'info', tab.id);
-          const html = await this.fetcher.fetchPageContent(info.linkUrl);
-          const pageMagnets = this.fetcher.extractMagnetsFromHTML(html);
-          magnetLinks.push(...pageMagnets);
-        } catch (error) {
-          Logger.error('BackgroundService', 'Failed to fetch link URL', error);
-        }
-      }
-    }
-    
-    if (info.selectionText) {
-      const matches = info.selectionText.match(CONFIG.REGEX.MAGNET_EXTRACT) || [];
-      magnetLinks.push(...matches.filter(m => Validators.magnet(m).valid));
-    }
-    
-    if (magnetLinks.length === 0 && info.pageUrl) {
+  if (alarm.name === CLEANUP_ALARM) {
+    if (!Services.initialized) await initializeServices();
+    await performPeriodicCleanup();
+  }
+});
+
+// 5. Context Menu (Hybrid Scraping Implemented Here)
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info?.menuItemId !== 'sendToPutio') return;
+    if (!Services.initialized) await initializeServices();
+
+    let target = info.linkUrl || info.selectionText || info.pageUrl;
+
+    if (target) {
+      target = target.trim();
       try {
-        // Check if we can execute scripts on this tab
-        if (tab.url && (tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://') || tab.url.startsWith('edge://') || tab.url.startsWith('about:'))) {
-          Logger.debug('BackgroundService', 'Cannot extract from restricted page', { url: tab.url });
-          return magnetLinks;
-        }
+        await Services.notifications.sendNotification('Processing...', 'info', tab?.id);
 
-        const [result] = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: () => {
+        // --- HYBRID ROBUSTNESS CHECK ---
+        // If it's a PAGE interaction (not a specific link click) and NOT a YTDL site
+        // We try Client-Side Scraping first for max coverage (JS-rendered sites)
+        let handled = false;
+
+        if (info.pageUrl && target === info.pageUrl && !Services.smartHandler.isYtDlSupported(target)) {
+          if (tab?.id) {
             try {
-              const magnets = new Set();
-              const regex = /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"<>]*/gi;
+              const scrapeRes = await chrome.tabs.sendMessage(tab.id, { action: 'scrapeMagnets' });
+              if (scrapeRes && scrapeRes.success && scrapeRes.magnets.length > 0) {
+                Logger.info('ContextMenu', `Scraped ${scrapeRes.magnets.length} magnets from tab DOM`);
 
-              // Search in visible text content (more efficient)
-              const textContent = document.body.textContent || '';
-              const textMatches = textContent.match(regex) || [];
-              textMatches.forEach(m => magnets.add(m));
-
-              // Search in links
-              const links = document.querySelectorAll('a[href*="magnet:"]');
-              links.forEach(link => {
-                const matches = link.href.match(regex) || [];
-                matches.forEach(m => magnets.add(m));
-              });
-
-              return Array.from(magnets);
+                // Process magnets in parallel
+                const results = await Services.smartHandler.handleMagnetsParallel(
+                  scrapeRes.magnets,
+                  'dom_scrape'
+                );
+                
+                const added = results.filter(r => r.success).length;
+                const duplicates = results.filter(r => r.resultCode === CONFIG.RESULTS.DUPLICATE).length;
+                let msg = 'Found items but failed to add';
+                let type = 'error';
+                if (added > 0) {
+                  msg = duplicates > 0
+                    ? `Added ${added} items (${duplicates} duplicates skipped)`
+                    : `Added ${added} items`;
+                  type = 'success';
+                } else if (duplicates > 0) {
+                  msg = 'All scraped items were already added';
+                  type = 'info';
+                }
+                await Services.notifications.sendNotification(msg, type, tab.id);
+                handled = true;
+              }
             } catch (e) {
-              console.error('Magnet extraction error:', e);
-              return [];
+              // Scrape failed (maybe content script not loaded or protected page)
+              // Fallback to server-side fetch below
             }
           }
-        });
-
-        if (result?.result && Array.isArray(result.result)) {
-          magnetLinks.push(...result.result.filter(m => Validators.magnet(m).valid));
         }
-      } catch (error) {
-        Logger.error('BackgroundService', 'Failed to extract from current page', error);
-      }
-    }
-    
-    return [...new Set(magnetLinks)];
-  }
-  
-  async processMagnetLinks(magnetLinks) {
-    const results = { success: 0, duplicate: 0, error: 0 };
-    
-    for (const magnetLink of magnetLinks) {
-      const hash = Utils.extractMagnetHash(magnetLink);
-      
-      if (!hash) {
-        results.error++;
-        continue;
-      }
-      
-      if (await Utils.isDuplicateMagnet(hash)) {
-        results.duplicate++;
-        continue;
-      }
-      
-      try {
-        await this.api.sendMagnet(magnetLink);
-        await Utils.markMagnetSubmitted(hash, 'context_menu');
-        results.success++;
-        
-      } catch (error) {
-        Logger.error('BackgroundService', 'Failed to send magnet', error);
-        results.error++;
-      }
-    }
-    
-    return results;
-  }
-  
-  async notifyResults(results, total, tabId = null) {
-    let message, type;
-    
-    if (total === 1) {
-      if (results.success === 1) {
-        message = CONFIG.MESSAGES.SUCCESS.SENT;
-        type = 'success';
-      } else if (results.duplicate === 1) {
-        message = CONFIG.MESSAGES.WARNING.DUPLICATE;
-        type = 'warning';
-      } else {
-        message = 'Failed to send';
-        type = 'error';
-      }
-    } else {
-      const parts = [];
-      if (results.success > 0) parts.push(`${results.success} sent`);
-      if (results.duplicate > 0) parts.push(`${results.duplicate} duplicates`);
-      if (results.error > 0) parts.push(`${results.error} failed`);
-      
-      message = parts.join(', ');
-      type = results.success > 0 ? 'success' :
-             results.duplicate > 0 ? 'warning' : 'error';
-    }
-    
-    await this.notifications.broadcast(message, type, tabId);
-  }
-  
-  async handleMessage(request, sender) {
-    const handlers = {
-      sendToPutio: () => this.handleSendToPutio(request, sender),
-      toggleAutoCancel: () => this.handleToggleAutoCancel(request),
-      getAutoCancelStatus: () => this.handleGetAutoCancelStatus(),
-      updateWhitelist: () => this.handleUpdateWhitelist(request),
-      getWhitelist: () => this.handleGetWhitelist(),
-      getLogs: () => this.handleGetLogs(request),
-      clearLogs: () => this.handleClearLogs(),
-      getStorageInfo: () => this.handleGetStorageInfo(),
-      notify: () => this.handleNotify(request, sender)
-    };
-    
-    const handler = handlers[request.action];
-    
-    if (!handler) {
-      throw new ExtensionError(`Unknown action: ${request.action}`, 'INVALID_ACTION');
-    }
-    
-    return await handler();
-  }
-  
-  async handleNotify(request, sender) {
-    const tabId = sender.tab?.id || null;
-    await this.notifications.broadcast(request.message, request.type || 'info', tabId);
-    return { success: true };
-  }
-  
-  async handleSendToPutio(request, sender) {
-    const hash = Utils.extractMagnetHash(request.magnetLink);
-    const tabId = sender.tab?.id || null;
-    
-    if (!hash) {
-      throw new ExtensionError(
-        CONFIG.MESSAGES.ERROR.MAGNET_INVALID,
-        'VALIDATION_ERROR'
-      );
-    }
-    
-    if (await Utils.isDuplicateMagnet(hash)) {
-      await this.notifications.broadcast(
-        CONFIG.MESSAGES.WARNING.DUPLICATE,
-        'warning',
-        tabId
-      );
-      return { success: false, error: CONFIG.MESSAGES.WARNING.DUPLICATE };
-    }
-    
-    try {
-      await this.api.sendMagnet(request.magnetLink);
-      await Utils.markMagnetSubmitted(hash, 'content_script');
-      await this.notifications.broadcast(
-        CONFIG.MESSAGES.SUCCESS.SENT,
-        'success',
-        tabId
-      );
-      
-      return { success: true };
-      
-    } catch (error) {
-      await this.notifications.broadcast(
-        error.message || 'Failed to send',
-        'error',
-        tabId
-      );
-      throw error;
-    }
-  }
-  
-  async handleToggleAutoCancel(request) {
-    await chrome.storage.local.set({
-      [CONFIG.STORAGE.KEYS.AUTO_CANCEL]: request.enabled
-    });
-    
-    if (request.enabled) {
-      await this.monitor.start();
-    } else {
-      await this.monitor.stop();
-    }
-    
-    await this.notifications.broadcast(
-      request.enabled ? CONFIG.MESSAGES.SUCCESS.ENABLED : CONFIG.MESSAGES.SUCCESS.DISABLED,
-      'success'
-    );
-    
-    return { success: true, enabled: request.enabled };
-  }
-  
-  async handleGetAutoCancelStatus() {
-    const storage = await chrome.storage.local.get([
-      CONFIG.STORAGE.KEYS.AUTO_CANCEL,
-      CONFIG.STORAGE.KEYS.WATCHED,
-      'autoCancelStats'
-    ]);
-    
-    return {
-      success: true,
-      enabled: storage[CONFIG.STORAGE.KEYS.AUTO_CANCEL] || false,
-      watchedCount: Object.keys(storage[CONFIG.STORAGE.KEYS.WATCHED] || {}).length,
-      stats: storage.autoCancelStats || {
-        total: 0,
-        completed: 0,
-        seeding: 0,
-        cancelled: 0,
-        lastCheck: null
-      }
-    };
-  }
-  
-  async handleUpdateWhitelist(request) {
-    const result = await Utils.updateWhitelistedDomains(request.domains);
-    
-    if (result) {
-      this.broadcastReloadWhitelist();
-      await this.notifications.broadcast('Domain list updated', 'success');
-    }
-    
-    return { success: result };
-  }
-  
-  async handleGetWhitelist() {
-    const domains = await Utils.getWhitelistedDomains();
-    return { success: true, domains };
-  }
-  
-  async handleGetLogs(request) {
-    const logs = await Logger.getLogs({
-      level: request.level,
-      component: request.component,
-      limit: request.limit
-    });
-    
-    return { success: true, logs };
-  }
-  
-  async handleClearLogs() {
-    await Logger.clearLogs();
-    await this.notifications.broadcast('Logs cleared', 'success');
-    return { success: true };
-  }
-  
-  async handleGetStorageInfo() {
-    const storage = await chrome.storage.local.get(null);
-    const size = new Blob([JSON.stringify(storage)]).size;
-    
-    return {
-      success: true,
-      size,
-      items: Object.keys(storage).length
-    };
-  }
-  
-  async loadAutoCancelState() {
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.AUTO_CANCEL]);
-    
-    if (storage[CONFIG.STORAGE.KEYS.AUTO_CANCEL]) {
-      await this.monitor.start();
-    }
-  }
-  
-  startCleanupInterval() {
-    chrome.alarms.create(CONFIG.ALARMS.CLEANUP, {
-      periodInMinutes: 30
-    });
-  }
-  
-  broadcastReloadWhitelist() {
-    chrome.tabs.query({}, (tabs) => {
-      tabs.forEach(tab => {
-        if (tab.id) {
-          chrome.tabs.sendMessage(tab.id, {
-            action: 'reloadWhitelist'
-          }).catch((error) => {
-            // Tab might not have content script loaded - this is expected and safe to ignore
-            Logger.debug('BackgroundService', `Could not reload whitelist in tab ${tab.id}:`, error.message);
+
+        if (!handled) {
+          // Standard Path: SmartHandler (checks YTDL -> Fetches Page -> Parses)
+          const res = await Services.smartHandler.process(target, 'context_menu', {
+            onPhase: (phasePayload) => emitOperationPhase({
+              ...phasePayload,
+              input: target,
+              source: 'context_menu'
+            }, tab?.id)
           });
-        }
-      });
-    });
-  }
-}
 
-const service = new BackgroundService();
-service.initialize();
+          const msg = formatResultMessage(res);
+          const notificationType = res.resultCode === CONFIG.RESULTS.IN_FLIGHT
+            ? 'info'
+            : res.success ? (
+            res.resultCode === CONFIG.RESULTS.DUPLICATE ||
+            res.resultCode === CONFIG.RESULTS.DUPLICATE_ALL
+              ? 'info'
+              : 'success'
+          ) : 'error';
+
+          await Services.notifications.sendNotification(msg, notificationType, tab?.id);
+        }
+
+      } catch (error) {
+        await Services.notifications.sendNotification(error.message, 'error', tab?.id);
+      }
+    }
+});
+
+// Initialize on load
+initializeServices().catch(console.error);

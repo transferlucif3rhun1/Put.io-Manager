@@ -1,820 +1,486 @@
+/**
+ * Put.io Manager - Content Script
+ * 
+ * Responsibilities:
+ * 1. Read whitelist from background (via storage/message).
+ * 2. Scan for magnet links on whitelisted domains.
+ * 3. Smart Inject: Check history to avoid duplicate icons.
+ * 4. Interactive UI: Handle clicks with animations (Spinner -> Tick/Cross).
+ */
+
+// Constants for memory management
+const MAX_ICONS = 200;
+const ICON_CLEANUP_INTERVAL = 60000; // 1 minute
+
 class IconManager {
   constructor() {
-    this.icons = new Map();
-    this.processing = new Set();
-    this.styles = null;
-    this.cleanupInterval = null;
-    this.startPeriodicCleanup();
+    this.icons = new Map(); // magnetLink -> element
+    this.boundHandlers = new Map(); // magnetLink -> bound handler
+    this.lastCleanup = Date.now();
+    this.injectStyles();
   }
 
-  startPeriodicCleanup() {
-    // Clean up orphaned icons every 30 seconds
-    this.cleanupInterval = setInterval(() => {
-      this.cleanupOrphanedIcons();
-    }, 30000);
-  }
-
-  cleanupOrphanedIcons() {
-    let removed = 0;
-    this.icons.forEach((icon, hash) => {
-      // Check if icon is still in the DOM
-      if (icon && !document.body.contains(icon)) {
-        this.icons.delete(hash);
-        this.processing.delete(hash);
-        removed++;
-      }
-    });
-    if (removed > 0) {
-      console.debug(`[Put.io] Cleaned up ${removed} orphaned icons`);
-    }
-  }
-  
   injectStyles() {
-    if (this.styles) return;
+    if (document.getElementById('putio-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'putio-styles';
+    // Use ANIMATIONS constants if available
+    const fadeDuration = (typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.ICON_FADE_DURATION : 500) + 'ms';
     
-    this.styles = document.createElement('style');
-    this.styles.id = 'putio-styles';
-    this.styles.textContent = `
-      .putio-icon {
-        display: inline-block;
-        width: 18px;
-        height: 18px;
-        margin-left: 4px;
-        vertical-align: middle;
-        cursor: pointer;
-        border-radius: 4px;
-        transition: transform 0.1s ease, opacity 0.1s ease;
-        opacity: 0.9;
-      }
-      
-      .putio-icon:hover {
-        transform: translateY(-1px) scale(1.05);
-        opacity: 1;
-        filter: drop-shadow(0 3px 12px rgba(102, 126, 234, 0.4));
-      }
-      
-      .putio-loading {
-        width: 18px;
-        height: 18px;
-        border: 2px solid #e2e8f0;
-        border-top: 2px solid #667eea;
-        border-radius: 50%;
-        animation: putio-spin 0.6s linear infinite;
-        display: inline-block;
-        vertical-align: middle;
-        margin-left: 4px;
-      }
-      
-      .putio-success {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 18px;
-        height: 18px;
-        margin-left: 4px;
-        border-radius: 4px;
-        background: linear-gradient(135deg, #48bb78 0%, #38a169 100%);
-        color: white;
-        font-weight: 700;
-        font-size: 11px;
-        vertical-align: middle;
-        animation: putio-bounce 0.2s ease;
-      }
-      
-      .putio-error {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 18px;
-        height: 18px;
-        margin-left: 4px;
-        border-radius: 4px;
-        background: linear-gradient(135deg, #fc8181 0%, #e53e3e 100%);
-        color: white;
-        font-weight: 700;
-        font-size: 11px;
-        vertical-align: middle;
-        animation: putio-shake 0.2s ease;
-      }
-      
-      .putio-notification {
-        position: fixed;
-        top: 24px;
-        right: 24px;
-        padding: 14px 18px;
-        border-radius: 10px;
-        color: white;
-        font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-        font-size: 14px;
-        font-weight: 500;
-        z-index: 2147483647;
-        box-shadow: 0 6px 24px rgba(0, 0, 0, 0.15);
-        max-width: 280px;
-        word-wrap: break-word;
-        cursor: pointer;
-        animation: putio-slide-in 0.15s ease;
-        pointer-events: auto;
-      }
-      
-      .putio-notification.success {
-        background: linear-gradient(135deg, rgba(72, 187, 120, 0.98) 0%, rgba(56, 161, 105, 0.98) 100%);
-      }
-      
-      .putio-notification.info {
-        background: linear-gradient(135deg, rgba(66, 153, 225, 0.98) 0%, rgba(49, 130, 206, 0.98) 100%);
-      }
-      
-      .putio-notification.warning {
-        background: linear-gradient(135deg, rgba(245, 173, 85, 0.98) 0%, rgba(255, 152, 0, 0.98) 100%);
-      }
-      
-      .putio-notification.error {
-        background: linear-gradient(135deg, rgba(252, 129, 129, 0.98) 0%, rgba(229, 62, 62, 0.98) 100%);
-      }
-      
-      .putio-notification.slide-out {
-        animation: putio-slide-out 0.15s ease forwards;
-      }
-      
-      @keyframes putio-spin {
-        0% { transform: rotate(0deg); }
-        100% { transform: rotate(360deg); }
-      }
-      
-      @keyframes putio-bounce {
-        0% { transform: scale(0); opacity: 0; }
-        50% { transform: scale(1.1); }
-        100% { transform: scale(1); opacity: 1; }
-      }
-      
-      @keyframes putio-shake {
-        0%, 100% { transform: translateX(0); }
-        25% { transform: translateX(-2px); }
-        75% { transform: translateX(2px); }
-      }
-      
-      @keyframes putio-slide-in {
-        from { transform: translateX(100%); opacity: 0; }
-        to { transform: translateX(0); opacity: 1; }
-      }
-      
-      @keyframes putio-slide-out {
-        from { transform: translateX(0); opacity: 1; }
-        to { transform: translateX(100%); opacity: 0; }
-      }
-    `;
+    // Check for reduced motion preference
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     
-    document.head.appendChild(this.styles);
-  }
-  
-  create(magnetHash) {
-    const icon = document.createElement('img');
-    icon.className = 'putio-icon';
-    icon.src = chrome.runtime.getURL('icon.png');
-    icon.title = 'Send to Put.io';
-    icon.alt = 'Put.io';
-    icon.dataset.magnetHash = magnetHash;
-    
-    icon.onerror = () => this.createFallback(icon, magnetHash);
-    
-    return icon;
-  }
-  
-  createFallback(icon, magnetHash) {
-    if (!icon.parentNode) return;
-    
-    const fallback = document.createElement('div');
-    fallback.innerHTML = '⬇';
-    fallback.className = 'putio-icon';
-    fallback.title = 'Send to Put.io';
-    fallback.dataset.magnetHash = magnetHash;
-    fallback.style.cssText = `
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 18px;
-      height: 18px;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-      color: white;
-      border-radius: 4px;
-      text-align: center;
-      font-size: 11px;
-      margin-left: 4px;
-      vertical-align: middle;
-      cursor: pointer;
-      font-weight: 600;
-      opacity: 0.9;
-      transition: all 0.1s ease;
-    `;
-    
-    icon.parentNode.replaceChild(fallback, icon);
-  }
-  
-  setState(element, state) {
-    if (!element?.parentNode) return null;
-    
-    const magnetHash = element.dataset.magnetHash;
-    let newElement;
-    
-    switch (state) {
-      case 'loading':
-        newElement = document.createElement('div');
-        newElement.className = 'putio-loading';
-        break;
-        
-      case 'success':
-        newElement = document.createElement('div');
-        newElement.className = 'putio-success';
-        newElement.innerHTML = '✓';
-        break;
-        
-      case 'error':
-        newElement = document.createElement('div');
-        newElement.className = 'putio-error';
-        newElement.innerHTML = '✕';
-        break;
-        
-      default:
-        return element;
-    }
-    
-    newElement.dataset.magnetHash = magnetHash;
-    element.parentNode.replaceChild(newElement, element);
-    
-    return newElement;
-  }
-  
-  remove(element) {
-    if (!element) return;
-    
-    const hash = element.dataset.magnetHash;
-    
-    if (hash) {
-      this.icons.delete(hash);
-      this.processing.delete(hash);
-    }
-    
-    if (element.parentNode) {
-      element.parentNode.removeChild(element);
-    }
-  }
-  
-  has(magnetHash) {
-    return this.icons.has(magnetHash);
-  }
-  
-  get(magnetHash) {
-    return this.icons.get(magnetHash);
-  }
-  
-  set(magnetHash, element) {
-    this.icons.set(magnetHash, element);
-  }
-  
-  isProcessing(magnetHash) {
-    return this.processing.has(magnetHash);
-  }
-  
-  startProcessing(magnetHash) {
-    this.processing.add(magnetHash);
-  }
-  
-  stopProcessing(magnetHash) {
-    this.processing.delete(magnetHash);
-  }
-  
-  cleanup() {
-    if (this.cleanupInterval) {
-      clearInterval(this.cleanupInterval);
-      this.cleanupInterval = null;
-    }
-
-    this.icons.forEach(icon => this.remove(icon));
-    this.icons.clear();
-    this.processing.clear();
-
-    if (this.styles?.parentNode) {
-      this.styles.parentNode.removeChild(this.styles);
-      this.styles = null;
-    }
-  }
-}
-
-class NotificationDisplay {
-  constructor() {
-    this.active = null;
-    this.queue = [];
-    this.lastShown = 0;
-    this.minInterval = 500;
-    this.maxQueueSize = 20; // Increased from 5 for bulk operations
-  }
-  
-  show(message, type = 'info', duration = 2000) {
-    if (!message || typeof message !== 'string') {
-      console.warn('Invalid notification message:', message);
-      return;
-    }
-    
-    if (!['success', 'error', 'warning', 'info'].includes(type)) {
-      type = 'info';
-    }
-    
-    const notification = { 
-      message: String(message), 
-      type: String(type), 
-      duration: parseInt(duration) || 2000 
-    };
-    
-    if (this.queue.length >= this.maxQueueSize) {
-      this.queue.shift();
-    }
-    
-    if (this.active) {
-      this.queue.push(notification);
-    } else {
-      const now = Date.now();
-      const timeSinceLast = now - this.lastShown;
-      
-      if (timeSinceLast < this.minInterval) {
-        setTimeout(() => this.display(notification), this.minInterval - timeSinceLast);
-      } else {
-        this.display(notification);
-      }
-    }
-  }
-  
-  display(notification) {
-    if (!notification || typeof notification !== 'object') {
-      console.error('Invalid notification object:', notification);
-      this.next();
-      return;
-    }
-    
-    const existing = document.querySelector('.putio-notification');
-    if (existing) {
-      existing.classList.add('slide-out');
-      setTimeout(() => {
-        if (existing.parentNode) {
-          existing.remove();
-        }
-      }, 150);
-    }
-    
-    const element = document.createElement('div');
-    element.className = `putio-notification ${notification.type || 'info'}`;
-    element.textContent = notification.message || 'Notification';
-    
-    element.addEventListener('click', () => {
-      element.classList.add('slide-out');
-      setTimeout(() => {
-        if (element.parentNode) {
-          element.remove();
-        }
-      }, 150);
-      this.next();
-    });
-    
-    try {
-      document.body.appendChild(element);
-      this.active = notification;
-      this.lastShown = Date.now();
-      
-      setTimeout(() => {
-        if (element.parentNode) {
-          element.classList.add('slide-out');
-          setTimeout(() => {
-            if (element.parentNode) {
-              element.remove();
+    style.textContent = `
+            @keyframes putio-spin {
+                0% { transform: rotate(0deg); }
+                100% { transform: rotate(360deg); }
             }
-          }, 150);
-        }
-        this.next();
-      }, notification.duration || 2000);
-    } catch (error) {
-      console.error('Failed to display notification:', error);
-      this.next();
-    }
+            @keyframes putio-fade-out {
+                0% { opacity: 1; transform: scale(1); }
+                100% { opacity: 0; transform: scale(0.5); }
+            }
+            @keyframes putio-pop {
+                0% { transform: scale(0.8); }
+                50% { transform: scale(1.2); }
+                100% { transform: scale(1); }
+            }
+            .putio-icon {
+                display: inline-block;
+                width: 16px;
+                height: 16px;
+                margin-left: 6px;
+                vertical-align: middle;
+                cursor: pointer;
+                transition: transform 0.2s;
+                z-index: 9999;
+            }
+            .putio-icon:hover {
+                transform: scale(1.2);
+            }
+            .putio-icon.loading {
+                border: 2px solid rgba(99, 102, 241, 0.3);
+                border-top: 2px solid #6366f1;
+                border-radius: 50%;
+                width: 12px;
+                height: 12px;
+                animation: ${reducedMotion ? 'none' : 'putio-spin 1s linear infinite'};
+                background: transparent;
+                padding: 0;
+            }
+            .putio-icon.success {
+                animation: ${reducedMotion ? 'none' : 'putio-pop 0.3s ease-out'};
+            }
+            .putio-icon.vanish {
+                animation: ${reducedMotion ? 'none' : 'putio-fade-out ' + fadeDuration + ' forwards'};
+            }
+        `;
+    document.head.appendChild(style);
   }
-  
-  next() {
-    this.active = null;
+
+  createIcon(magnetLink) {
+    // Enforce icon pool limit to prevent memory bloat
+    if (this.icons.size >= MAX_ICONS) {
+      const oldest = this.icons.keys().next().value;
+      this.removeIcon(oldest);
+    }
     
-    if (this.queue.length > 0) {
-      const nextNotification = this.queue.shift();
-      setTimeout(() => {
-        this.display(nextNotification);
-      }, 200);
+    if (this.icons.has(magnetLink)) return this.icons.get(magnetLink);
+
+    const img = document.createElement('img');
+    img.src = chrome.runtime.getURL('icon.png');
+    img.className = 'putio-icon';
+    img.title = 'Send to Put.io';
+    img.dataset.magnet = magnetLink;
+    img.dataset.processing = 'false';
+
+    const boundHandler = (e) => this.handleClick(e, magnetLink, img);
+    img.addEventListener('click', boundHandler);
+    this.boundHandlers.set(magnetLink, boundHandler);
+    this.icons.set(magnetLink, img);
+    
+    // Periodic cleanup of orphaned icons
+    this.maybeCleanup();
+    
+    return img;
+  }
+
+  removeIcon(magnetLink) {
+    const img = this.icons.get(magnetLink);
+    const handler = this.boundHandlers.get(magnetLink);
+    if (img) {
+      if (handler) {
+        img.removeEventListener('click', handler);
+      }
+      img.remove();
+      this.icons.delete(magnetLink);
+    }
+    if (handler) {
+      this.boundHandlers.delete(magnetLink);
     }
   }
-  
-  cleanup() {
-    document.querySelectorAll('.putio-notification').forEach(el => {
-      if (el.parentNode) {
-        el.remove();
+
+  /**
+   * Clean up orphaned icons (elements removed from DOM but still in Map)
+   */
+  cleanOrphanedIcons() {
+    const toRemove = [];
+    this.icons.forEach((element, magnetLink) => {
+      if (!document.body.contains(element)) {
+        toRemove.push(magnetLink);
       }
     });
-    this.active = null;
-    this.queue = [];
-    this.lastShown = 0;
+    toRemove.forEach(key => this.removeIcon(key));
+    
+    if (toRemove.length > 0) {
+      console.log('[Put.io] Cleaned', toRemove.length, 'orphaned icons');
+    }
+  }
+
+  maybeCleanup() {
+    const now = Date.now();
+    if (now - this.lastCleanup > ICON_CLEANUP_INTERVAL) {
+      this.cleanOrphanedIcons();
+      this.lastCleanup = now;
+    }
+  }
+
+  /**
+   * Clear all icons (used on SPA navigation)
+   */
+  clearAllIcons() {
+    const keys = Array.from(this.icons.keys());
+    keys.forEach(key => this.removeIcon(key));
+  }
+
+  async handleClick(e, magnetLink, imgElement) {
+    e.preventDefault();
+    e.stopPropagation();
+
+    // Atomic processing check using dataset
+    if (imgElement.dataset.processing === 'true') return;
+    imgElement.dataset.processing = 'true';
+
+    // State: Loading - Use ICONS constant if available
+    const originalSrc = imgElement.src;
+    const transparentIcon = typeof ICONS !== 'undefined' ? ICONS.TRANSPARENT : 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    imgElement.src = transparentIcon;
+    imgElement.classList.add('loading');
+
+    // Get animation timings from constants if available
+    const successDisplay = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.SUCCESS_DISPLAY : 1000;
+    const fadeDuration = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.ICON_FADE_DURATION : 500;
+    const errorReset = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.ERROR_RESET : 2000;
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'sendToPutio',
+        magnetLink: magnetLink,
+        source: window.location.hostname
+      });
+
+      // Remove loading state
+      imgElement.classList.remove('loading');
+
+      if (res.success) {
+        const successIcon = typeof ICONS !== 'undefined' ? ICONS.SUCCESS : 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMTBiOTgxIiBzdHJva2Utd2lkdGg9IjMiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBvbHlsaW5lIHBvaW50cz0iMjAgNiA5IDE3IDQgMTIiPjwvcG9seWxpbmU+PC9zdmc+';
+        imgElement.src = successIcon;
+        imgElement.classList.add('success');
+        const duplicateResult = res.resultCode === CONFIG.RESULTS.DUPLICATE || res.resultCode === CONFIG.RESULTS.DUPLICATE_ALL;
+        Toaster.show(duplicateResult ? 'Already added' : (res.message || 'Sent to Put.io'), duplicateResult ? 'info' : 'success');
+
+        setTimeout(() => {
+          imgElement.classList.add('vanish');
+          setTimeout(() => {
+            this.removeIcon(magnetLink);
+          }, fadeDuration);
+        }, successDisplay);
+
+      } else {
+        if (res.resultCode === CONFIG.RESULTS.IN_FLIGHT) {
+          Toaster.show(res.message || 'Already processing', 'info');
+          imgElement.src = originalSrc;
+          imgElement.dataset.processing = 'false';
+          return;
+        }
+        throw new Error(res.message || res.error || 'Failed');
+      }
+    } catch (err) {
+      console.error('[Put.io] Transfer failed', err);
+
+      imgElement.classList.remove('loading');
+      const errorIcon = typeof ICONS !== 'undefined' ? ICONS.ERROR : 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZWY0NDQ0IiBzdHJva2Utd2lkdGg9IjMiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PGxpbmUgeDE9IjE4IiB5MT0iNiIgeDI9IjYiIHkyPSIxOCI+PC9saW5lPjxsaW5lIHgxPSI2IiB5MT0iNiIgeDI9IjE4IiB5Mj0iMTgiPjwvbGluZT48L3N2Zz4=';
+      imgElement.src = errorIcon;
+      Toaster.show(err.message || 'Transfer failed', 'error');
+
+      // Reset after delay
+      setTimeout(() => {
+        imgElement.src = originalSrc;
+        imgElement.dataset.processing = 'false';
+      }, errorReset);
+    }
   }
 }
 
 class MagnetScanner {
-  constructor(iconManager) {
-    this.iconManager = iconManager;
-    this.observer = null;
-    this.scanDebounced = this.debounce(this.scan.bind(this), 200);
-    this.mutationCount = 0;
-    this.lastScanTime = 0;
-    this.scanThrottleMs = 500; // Minimum time between scans
+  static observer = null;
+  static iconMgr = null;
+  static activeTransfers = new Set();
+  static lastUrl = location.href;
+  static urlObserver = null;
+
+  static historyItemToIdentity(item) {
+    if (!item || item.status !== 'success') return null;
+    if (item.meta?.identityKey) return item.meta.identityKey;
+
+    const hash = Utils.extractMagnetHash(item.value || '');
+    if (hash) return `ih:${hash}`;
+    return null;
   }
-  
-  scan() {
-    const now = Date.now();
-    if (now - this.lastScanTime < this.scanThrottleMs) {
-      return; // Skip scan if called too frequently
-    }
-    this.lastScanTime = now;
-    this.mutationCount = 0;
 
-    this.scanLinks();
-    this.scanText();
-  }
-  
-  scanLinks() {
-    const links = document.querySelectorAll('a[href*="magnet:"]');
-    
-    links.forEach(link => {
-      const magnetLink = this.extractMagnet(link.href);
-      if (!magnetLink) return;
-      
-      const hash = this.extractHash(magnetLink);
-      if (!hash || this.iconManager.has(hash)) return;
-      
-      if (link.querySelector('.putio-icon, .putio-loading, .putio-success, .putio-error')) return;
-      
-      this.inject(link, magnetLink, hash);
-    });
-  }
-  
-  scanText() {
-    // Quick check if there are any magnets on the page first
-    if (!document.body.textContent.includes('magnet:?xt=urn:btih:')) {
-      return;
-    }
+  static async start() {
+    // Fetch current history hashes/urls for deduplication
+    const historyData = await chrome.storage.local.get(['putio_history']);
+    const history = historyData.putio_history || [];
 
-    const walker = document.createTreeWalker(
-      document.body,
-      NodeFilter.SHOW_TEXT,
-      {
-        acceptNode: node => {
-          if (!node.textContent.includes('magnet:')) {
-            return NodeFilter.FILTER_REJECT;
-          }
-
-          const parent = node.parentNode;
-          if (parent.tagName === 'SCRIPT' ||
-              parent.tagName === 'STYLE' ||
-              parent.tagName === 'NOSCRIPT' ||
-              parent.classList?.contains('putio-icon') ||
-              parent.classList?.contains('putio-notification')) {
-            return NodeFilter.FILTER_REJECT;
-          }
-
-          return NodeFilter.FILTER_ACCEPT;
-        }
-      }
+    // Create lookup set (checking magnet strings directly)
+    // We only care about SUCCESSFUL transfers.
+    this.activeTransfers = new Set(
+      history
+        .map(h => this.historyItemToIdentity(h))
+        .filter(Boolean)
     );
 
-    const textNodes = [];
-    let node;
-    let nodeCount = 0;
-    const maxNodes = 500; // Limit processing on very large pages
-
-    while (node = walker.nextNode()) {
-      textNodes.push(node);
-      nodeCount++;
-      if (nodeCount >= maxNodes) {
-        console.debug('[Put.io] Text scan limited to first 500 nodes');
-        break;
+    // Listen for history updates to keep the cache fresh
+    chrome.storage.onChanged.addListener((changes) => {
+      if (changes.putio_history) {
+        this.activeTransfers = new Set(
+          (changes.putio_history.newValue || [])
+            .map(h => this.historyItemToIdentity(h))
+            .filter(Boolean)
+        );
       }
-    }
-
-    textNodes.forEach(textNode => {
-      if (!textNode.parentNode) return;
-
-      const matches = textNode.textContent.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"]*/gi);
-      if (!matches) return;
-
-      matches.forEach(magnetLink => {
-        const hash = this.extractHash(magnetLink);
-        if (!hash || this.iconManager.has(hash)) return;
-
-        this.inject(textNode.parentNode, magnetLink, hash);
-      });
     });
+
+    this.iconMgr = new IconManager();
+    
+    const process = () => {
+      // Early exit if extension context is invalid
+      if (!chrome.runtime?.id) return;
+
+      const links = document.querySelectorAll('a[href^="magnet:"]');
+      links.forEach(link => {
+        const magnet = link.href;
+
+        // 1. Skip if already processing/injected
+        if (link.dataset.putioInjected === 'true') return;
+
+        // 2. Skip if we already transferred this successfully
+        const magnetHash = Utils.extractMagnetHash(magnet);
+        if (magnetHash && this.activeTransfers.has(`ih:${magnetHash}`)) return;
+
+        // 3. Inject
+        const icon = this.iconMgr.createIcon(magnet);
+        if (!link.parentNode) return;
+        link.parentNode.insertBefore(icon, link.nextSibling);
+        link.dataset.putioInjected = 'true';
+      });
+    };
+
+    // Initial scan
+    process();
+
+    // Get debounce delay from constants if available
+    const debounceDelay = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.DEBOUNCE_DELAY : 100;
+
+    // Debounced process function to avoid excessive calls on heavy sites
+    let debounceTimeout = null;
+    const debouncedProcess = () => {
+      if (debounceTimeout) clearTimeout(debounceTimeout);
+      debounceTimeout = setTimeout(process, debounceDelay);
+    };
+
+    // Observe DOM for dynamic content (SPAs, infinite scroll)
+    this.observer = new MutationObserver(debouncedProcess);
+    this.observer.observe(document.body, { childList: true, subtree: true });
+    
+    // Setup SPA navigation detection
+    this.setupNavigationDetection();
   }
   
-  inject(element, magnetLink, hash) {
-    const icon = this.iconManager.create(hash);
-    
-    icon.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.send(magnetLink, icon);
-    });
-    
-    if (element.parentNode) {
-      element.parentNode.insertBefore(icon, element.nextSibling);
-    } else {
-      element.appendChild(icon);
-    }
-    
-    this.iconManager.set(hash, icon);
-  }
-
-  recreateIconWithRetry(hash, magnetLink, currentIcon) {
-    setTimeout(() => {
-      const newIcon = this.iconManager.create(hash);
-
-      newIcon.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.send(magnetLink, newIcon);
-      });
-
-      if (currentIcon.parentNode) {
-        currentIcon.parentNode.replaceChild(newIcon, currentIcon);
-      }
-
-      this.iconManager.set(hash, newIcon);
-    }, 1500);
-  }
-
-  async send(magnetLink, icon) {
-    const hash = this.extractHash(magnetLink);
-
-    if (!hash) return;
-
-    // Check if extension context is valid
-    if (!chrome.runtime?.id) {
-      console.warn('[Put.io] Extension context invalid - may have been reloaded');
-      this.iconManager.setState(icon, 'error');
-      return;
-    }
-
-    if (this.iconManager.isProcessing(hash)) return;
-
-    this.iconManager.startProcessing(hash);
-
-    let currentIcon = icon;
-
-    try {
-      currentIcon = this.iconManager.setState(currentIcon, 'loading');
-
-      const response = await chrome.runtime.sendMessage({
-        action: 'sendToPutio',
-        magnetLink: magnetLink
-      });
-
-      if (response && response.success) {
-        currentIcon = this.iconManager.setState(currentIcon, 'success');
-
-        setTimeout(() => {
-          this.iconManager.remove(currentIcon);
-        }, 1000);
-      } else {
-        currentIcon = this.iconManager.setState(currentIcon, 'error');
-        this.recreateIconWithRetry(hash, magnetLink, currentIcon);
-      }
-    } catch (error) {
-      // Check if error is due to extension reload
-      if (error.message && (error.message.includes('Extension context') ||
-                            error.message.includes('message port') ||
-                            error.message.includes('Receiving end does not exist'))) {
-        console.warn('[Put.io] Extension appears to have been reloaded');
-        this.iconManager.setState(currentIcon, 'error');
-        this.iconManager.stopProcessing(hash);
-        return;
-      }
-
-      console.error('[Put.io] Failed to send magnet:', error);
-      currentIcon = this.iconManager.setState(currentIcon, 'error');
-      this.recreateIconWithRetry(hash, magnetLink, currentIcon);
-    } finally {
-      this.iconManager.stopProcessing(hash);
-    }
-  }
-  
-  startObserving() {
-    if (this.observer) return;
-
-    this.observer = new MutationObserver(mutations => {
-      this.mutationCount += mutations.length;
-
-      // If too many mutations too quickly, throttle more aggressively
-      if (this.mutationCount > 100) {
-        this.scanDebounced();
-        return;
-      }
-
-      let shouldScan = false;
-
-      for (const mutation of mutations) {
-        if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
-          for (const node of mutation.addedNodes) {
-            // Skip our own elements
-            if (node.nodeType === Node.ELEMENT_NODE) {
-              if (node.classList?.contains('putio-icon') ||
-                  node.classList?.contains('putio-notification') ||
-                  node.classList?.contains('putio-loading') ||
-                  node.classList?.contains('putio-success') ||
-                  node.classList?.contains('putio-error')) {
-                continue;
-              }
-
-              if (this.containsMagnet(node)) {
-                shouldScan = true;
-                break;
-              }
-            } else if (node.nodeType === Node.TEXT_NODE) {
-              if (node.textContent?.includes('magnet:')) {
-                shouldScan = true;
-                break;
-              }
-            }
-          }
+  /**
+   * Detect client-side navigation (SPA) and clean up icons
+   */
+  static setupNavigationDetection() {
+    // Use MutationObserver to detect URL changes (common in SPAs)
+    this.urlObserver = new MutationObserver(() => {
+      if (location.href !== this.lastUrl) {
+        this.lastUrl = location.href;
+        // Clear all icons on navigation
+        if (this.iconMgr) {
+          this.iconMgr.clearAllIcons();
         }
-        if (shouldScan) break;
-      }
-
-      if (shouldScan) {
-        this.scanDebounced();
+        // Clear injection markers
+        document.querySelectorAll('[data-putio-injected]').forEach(el => {
+          delete el.dataset.putioInjected;
+        });
       }
     });
-
-    this.observer.observe(document.body, {
-      childList: true,
-      subtree: true
-    });
+    
+    this.urlObserver.observe(document.body, { childList: true, subtree: true });
   }
-  
-  stopObserving() {
+
+  static stop() {
     if (this.observer) {
       this.observer.disconnect();
       this.observer = null;
     }
-  }
-  
-  containsMagnet(element) {
-    return element.querySelector?.('a[href*="magnet:"]') || 
-           element.textContent?.includes('magnet:');
-  }
-  
-  extractMagnet(url) {
-    if (!url) return null;
-    const match = url.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"]*/i);
-    return match ? match[0] : null;
-  }
-  
-  extractHash(magnetLink) {
-    if (!magnetLink) return null;
-    const match = magnetLink.match(/xt=urn:btih:([a-zA-Z0-9]+)/i);
-    return match ? match[1].toLowerCase() : null;
-  }
-  
-  debounce(func, delay) {
-    let timeout;
-    return function(...args) {
-      clearTimeout(timeout);
-      timeout = setTimeout(() => func.apply(this, args), delay);
-    };
+    if (this.urlObserver) {
+      this.urlObserver.disconnect();
+      this.urlObserver = null;
+    }
   }
 }
 
-class ContentScript {
+
+// --- Helper: Toast Notifications ---
+class NotificationDisplay {
   constructor() {
-    this.isActive = false;
-    this.iconManager = new IconManager();
-    this.notifications = new NotificationDisplay();
-    this.scanner = new MagnetScanner(this.iconManager);
+    this.container = null;
   }
-  
-  async initialize() {
-    if (!chrome.runtime?.id) {
-      console.warn('Extension context invalid');
-      return;
-    }
-    
-    try {
-      const isWhitelisted = await this.checkWhitelist();
-      
-      if (isWhitelisted) {
-        this.activate();
-      }
-      
-      this.setupListeners();
-      
-    } catch (error) {
-      console.error('Failed to initialize:', error);
-    }
-  }
-  
-  async checkWhitelist() {
-    try {
-      const response = await chrome.runtime.sendMessage({ action: 'getWhitelist' });
-      
-      if (!response || !response.domains) {
-        return false;
-      }
-      
-      const domains = response.domains;
-      const hostname = window.location.hostname;
-      
-      return domains.some(domain => {
-        return hostname === domain || hostname.endsWith('.' + domain);
-      });
-    } catch (error) {
-      console.error('Failed to check whitelist:', error);
-      return false;
-    }
-  }
-  
-  activate() {
-    if (this.isActive) return;
-    
-    this.isActive = true;
-    this.iconManager.injectStyles();
-    this.scanner.scan();
-    this.scanner.startObserving();
-  }
-  
-  deactivate() {
-    if (!this.isActive) return;
-    
-    this.isActive = false;
-    this.scanner.stopObserving();
-    this.iconManager.cleanup();
-    this.notifications.cleanup();
-  }
-  
-  setupListeners() {
-    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-      try {
-        if (!request || typeof request !== 'object') {
-          return;
-        }
-        
-        switch (request.action) {
-          case 'showNotification':
-            if (request.message) {
-              this.notifications.show(
-                String(request.message), 
-                request.type || 'info',
-                request.duration || 2000
-              );
-            }
-            break;
-            
-          case 'reloadWhitelist':
-            this.reload();
-            break;
-        }
-      } catch (error) {
-        console.error('Message handler error:', error);
-      }
+
+  createContainer() {
+    if (this.container) return;
+    this.container = document.createElement('div');
+    this.container.id = 'putio-toast-container';
+    Object.assign(this.container.style, {
+      position: 'fixed',
+      top: '20px',
+      right: '20px',
+      zIndex: '2147483647',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '10px',
+      pointerEvents: 'none'
     });
-    
-    window.addEventListener('beforeunload', () => this.cleanup());
-    
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        this.scanner.stopObserving();
-      } else if (this.isActive) {
-        this.scanner.startObserving();
-      }
+    document.body.appendChild(this.container);
+  }
+
+  show(message, type = 'info') {
+    this.createContainer();
+
+    const toast = document.createElement('div');
+    const bgColor = type === 'success' ? '#10b981' : (type === 'error' ? '#ef4444' : '#3b82f6');
+
+    Object.assign(toast.style, {
+      background: '#1f2937',
+      color: '#fff',
+      padding: '12px 16px',
+      borderRadius: '8px',
+      boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
+      borderLeft: `4px solid ${bgColor}`,
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      fontSize: '13px',
+      opacity: '0',
+      transform: 'translateY(-10px)',
+      transition: 'all 0.3s cubic-bezier(0.16, 1, 0.3, 1)',
+      display: 'flex',
+      alignItems: 'center',
+      gap: '8px',
+      maxWidth: '300px'
     });
-  }
-  
-  async reload() {
-    this.deactivate();
-    
-    const isWhitelisted = await this.checkWhitelist();
-    
-    if (isWhitelisted) {
-      this.activate();
-    }
-  }
-  
-  cleanup() {
-    this.deactivate();
+
+    const icon = type === 'success' ? '✓' : (type === 'error' ? '✕' : 'ℹ');
+    toast.innerHTML = `<span style="color:${bgColor}; font-weight:bold;">${icon}</span> <span>${message}</span>`;
+
+    this.container.appendChild(toast);
+
+    // Animate In
+    requestAnimationFrame(() => {
+      toast.style.opacity = '1';
+      toast.style.transform = 'translateY(0)';
+    });
+
+    // Animate Out & Remove
+    const toastDisplay = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.TOAST_DISPLAY : 3500;
+    const toastFade = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.TOAST_FADE : 300;
+    setTimeout(() => {
+      toast.style.opacity = '0';
+      toast.style.transform = 'translateY(-10px)';
+      setTimeout(() => toast.remove(), toastFade);
+    }, toastDisplay);
   }
 }
 
-const contentScript = new ContentScript();
+// Global Notification Instance
+const Toaster = new NotificationDisplay();
+
+// Message Listener for Background Events
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.action === 'showNotification') {
+    Toaster.show(request.message, request.type);
+  }
+  if (request.action === 'scrapeMagnets') {
+    const magnets = [];
+    document.querySelectorAll('a[href^="magnet:"]').forEach(link => {
+      magnets.push(link.href);
+    });
+    // Also try to find magnets in page source
+    const pageContent = document.documentElement.innerHTML;
+    const matches = pageContent.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"']*/gi) || [];
+    matches.forEach(m => {
+      if (!magnets.includes(m)) magnets.push(m);
+    });
+    sendResponse({ success: true, magnets });
+    return true;
+  }
+});
+
+// Entry Point
+async function init() {
+  if (!chrome.runtime?.id) return; // Orphaned check
+
+  try {
+    const res = await chrome.runtime.sendMessage({ action: 'getWhitelist' });
+
+    let shouldInject = false;
+    if (res && res.success && Array.isArray(res.domains)) {
+      const hostname = window.location.hostname;
+      shouldInject = res.domains.some(d => hostname.includes(d));
+    }
+
+    // --- DEBUG OVERRIDE ---
+    // shouldInject = true; 
+    // ----------------------
+
+    if (shouldInject) {
+      console.log('[Put.io] Whitelisted. Starting Scanner...');
+      MagnetScanner.start();
+    }
+  } catch (e) {
+    console.error('[Put.io] Init error:', e);
+  }
+}
+
+// Check periodically if extension context is still valid
+let orphanCheckInterval = setInterval(() => {
+  if (!chrome.runtime?.id) {
+    console.log('[Put.io] Extension context invalidated, stopping scanner');
+    MagnetScanner.stop();
+    clearInterval(orphanCheckInterval);
+    orphanCheckInterval = null;
+  }
+}, 5000);
+
+window.addEventListener('pagehide', () => {
+  MagnetScanner.stop();
+  if (orphanCheckInterval) {
+    clearInterval(orphanCheckInterval);
+    orphanCheckInterval = null;
+  }
+});
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => contentScript.initialize());
+  document.addEventListener('DOMContentLoaded', init);
 } else {
-  contentScript.initialize();
+  init();
 }

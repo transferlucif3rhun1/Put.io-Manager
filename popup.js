@@ -1,868 +1,819 @@
-class Component {
-  constructor(selector, state) {
-    this.element = typeof selector === 'string' ? 
-      document.querySelector(selector) : selector;
-    this.state = state;
-    this.listeners = [];
-  }
-  
-  $(selector) {
-    return this.element.querySelector(selector);
-  }
-  
-  $$(selector) {
-    return Array.from(this.element.querySelectorAll(selector));
-  }
-  
-  on(element, event, handler) {
-    const el = typeof element === 'string' ? this.$(element) : element;
-    if (!el) return;
-    
-    const boundHandler = handler.bind(this);
-    el.addEventListener(event, boundHandler);
-    this.listeners.push({ element: el, event, handler: boundHandler });
-  }
-  
-  show() {
-    if (this.element) this.element.style.display = '';
-  }
-  
-  hide() {
-    if (this.element) this.element.style.display = 'none';
-  }
-  
-  destroy() {
-    if (this.statsInterval) {
-      clearInterval(this.statsInterval);
-      this.statsInterval = null;
-    }
-    if (this.autoSaveTimer) {
-      clearTimeout(this.autoSaveTimer);
-      this.autoSaveTimer = null;
-    }
-    if (this.storageInterval) {
-      clearInterval(this.storageInterval);
-      this.storageInterval = null;
-    }
-    if (this.statusInterval) {
-      clearInterval(this.statusInterval);
-      this.statusInterval = null;
-    }
-    this.listeners.forEach(({ element, event, handler }) => {
-      element.removeEventListener(event, handler);
-    });
-    this.listeners = [];
-  }
-}
-
-class TabManager extends Component {
-  constructor(state) {
-    super('.tabs', state);
-    this.panels = {};
-    this.activeTab = null;
-  }
-  
-  initialize() {
-    this.$$('.tab').forEach(tab => {
-      const name = tab.dataset.tab;
-      this.panels[name] = document.getElementById(name);
-      this.on(tab, 'click', () => this.switchTo(name));
-    });
-    
-    this.switchTo('settings');
-    return this;
-  }
-  
-  switchTo(name) {
-    if (this.activeTab === name) return;
-    
-    this.$$('.tab').forEach(tab => {
-      tab.classList.toggle('active', tab.dataset.tab === name);
-    });
-    
-    Object.entries(this.panels).forEach(([panelName, panel]) => {
-      panel.classList.toggle('active', panelName === name);
-    });
-    
-    this.activeTab = name;
-    this.state.set('ui.activeTab', name);
-    
-    if (this.state.tabHandlers[name]) {
-      this.state.tabHandlers[name]();
-    }
-  }
-}
-
-class SettingsComponent extends Component {
-  constructor(state) {
-    super('#settings', state);
-    this.autoSaveTimer = null;
-    this.hasApiKey = false;
-    this.statsInterval = null;
-    this.lastCancelledCount = 0;
-  }
-  
-  initialize() {
-    this.elements = {
-      apiKey: this.$('#apiKey'),
-      retentionDays: this.$('#retentionDays'),
-      clearButton: this.$('#clearTransfers'),
-      storageInfo: this.$('#storageInfo'),
-      autoCancel: this.$('#autoCancelToggle'),
-      autoCancelStatus: this.$('#autoCancelStatus'),
-      apiKeyStatus: this.$('#apiKeyStatus'),
-      transferStats: this.$('#transferStats'),
-      statTotal: this.$('#statTotal'),
-      statCompleted: this.$('#statCompleted'),
-      statSeeding: this.$('#statSeeding'),
-      statCancelled: this.$('#statCancelled')
-    };
-
-    this.attachListeners();
-    this.load();
-
-    // Store interval IDs for cleanup
-    this.storageInterval = setInterval(() => this.updateStorageInfo(), 5000);
-    this.statusInterval = setInterval(() => this.updateAutoCancelStatus(), 5000);
-
-    return this;
-  }
-  
-  attachListeners() {
-    this.on(this.elements.apiKey, 'input', () => this.handleApiKeyChange());
-    this.on(this.elements.retentionDays, 'change', () => this.autoSave());
-    this.on(this.elements.clearButton, 'click', this.clearTransfers);
-    this.on(this.elements.autoCancel, 'change', this.toggleAutoCancel);
-    
-    this.on(this.elements.apiKey, 'focus', () => {
-      if (this.hasApiKey && this.elements.apiKey.placeholder === '••••••••••••••••') {
-        this.elements.apiKey.placeholder = 'Enter new API key to replace';
-      }
-    });
-    
-    this.on(this.elements.apiKey, 'blur', () => {
-      if (!this.elements.apiKey.value && this.hasApiKey) {
-        this.elements.apiKey.placeholder = '••••••••••••••••';
-      }
-    });
-  }
-  
-  async load() {
-    const storage = await chrome.storage.local.get([
-      CONFIG.STORAGE.KEYS.API_KEY,
-      'retentionDays',
-      CONFIG.STORAGE.KEYS.AUTO_CANCEL
-    ]);
-    
-    if (storage[CONFIG.STORAGE.KEYS.API_KEY]) {
-      this.hasApiKey = true;
-      this.elements.apiKey.placeholder = '••••••••••••••••';
-      this.elements.apiKey.value = '';
-      this.updateApiKeyStatus(true);
-    } else {
-      this.hasApiKey = false;
-      this.elements.apiKey.placeholder = 'Enter your Put.io API key';
-      this.updateApiKeyStatus(false);
-    }
-    
-    this.elements.retentionDays.value = storage.retentionDays || CONFIG.STORAGE.RETENTION_DAYS;
-    this.elements.autoCancel.checked = storage[CONFIG.STORAGE.KEYS.AUTO_CANCEL] || false;
-    
-    await this.updateStorageInfo();
-    await this.updateAutoCancelStatus();
-  }
-  
-  handleApiKeyChange() {
-    if (this.autoSaveTimer) {
-      clearTimeout(this.autoSaveTimer);
-    }
-    
-    this.autoSaveTimer = setTimeout(() => {
-      this.autoSave();
-    }, 1000);
-  }
-  
-  async autoSave() {
-    const apiKey = this.elements.apiKey.value.trim();
-    const retentionDays = parseInt(this.elements.retentionDays.value);
-    
-    if (retentionDays < CONFIG.LIMITS.MIN_RETENTION_DAYS || 
-        retentionDays > CONFIG.LIMITS.MAX_RETENTION_DAYS) {
-      this.state.notify(
-        `Retention must be ${CONFIG.LIMITS.MIN_RETENTION_DAYS}-${CONFIG.LIMITS.MAX_RETENTION_DAYS} days`,
-        'error'
-      );
-      this.elements.retentionDays.value = CONFIG.STORAGE.RETENTION_DAYS;
-      return;
-    }
-    
-    try {
-      const updates = { retentionDays };
-      
-      if (apiKey) {
-        const validation = Validators.apiKey(apiKey);
-        if (!validation.valid) {
-          this.state.notify(validation.error, 'error');
-          return;
-        }
-        updates[CONFIG.STORAGE.KEYS.API_KEY] = apiKey;
-        this.hasApiKey = true;
-        this.updateApiKeyStatus(true);
-        
-        this.elements.apiKey.value = '';
-        this.elements.apiKey.placeholder = '••••••••••••••••';
-        
-        this.state.notify('API key saved', 'success');
-      }
-      
-      await chrome.storage.local.set(updates);
-      
-      Logger.info('Settings', 'Settings auto-saved', { retentionDays });
-      
-    } catch (error) {
-      this.state.notify('Failed to save settings', 'error');
-      Logger.error('Settings', 'Auto-save failed', error);
-    }
-  }
-  
-  updateApiKeyStatus(hasKey) {
-    if (this.elements.apiKeyStatus) {
-      if (hasKey) {
-        this.elements.apiKeyStatus.innerHTML = '<span style="color: #38a169;">✓ API key configured</span>';
-      } else {
-        this.elements.apiKeyStatus.innerHTML = '<span style="color: #e53e3e;">✗ No API key set</span>';
-      }
-    }
-  }
-  
-  async clearTransfers() {
-    if (!confirm('Clear all transfer history? This cannot be undone.')) return;
-    
-    this.setLoading(this.elements.clearButton, true);
-    
-    try {
-      await chrome.storage.local.remove([CONFIG.STORAGE.KEYS.TRANSFERS]);
-      this.state.notify(CONFIG.MESSAGES.SUCCESS.CLEARED, 'success');
-      await this.updateStorageInfo();
-      
-    } catch (error) {
-      this.state.notify('Failed to clear transfers', 'error');
-    } finally {
-      this.setLoading(this.elements.clearButton, false);
-    }
-  }
-  
-  async toggleAutoCancel() {
-    const enabled = this.elements.autoCancel.checked;
-    
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.API_KEY]);
-    
-    if (enabled && !storage[CONFIG.STORAGE.KEYS.API_KEY]) {
-      this.state.notify(CONFIG.MESSAGES.ERROR.API_KEY_REQUIRED, 'error');
-      this.elements.autoCancel.checked = false;
-      return;
-    }
-    
-    this.elements.autoCancel.disabled = true;
-    this.elements.autoCancelStatus.textContent = 'Updating...';
-    
-    if (enabled && this.elements.transferStats) {
-      this.elements.transferStats.style.display = 'grid';
-      this.elements.statTotal.textContent = '...';
-      this.elements.statCompleted.textContent = '...';
-      this.elements.statSeeding.textContent = '...';
-      this.elements.statCancelled.textContent = '...';
-    } else if (this.elements.transferStats) {
-      this.elements.transferStats.style.display = 'none';
-    }
-    
-    try {
-      const response = await chrome.runtime.sendMessage({
-        action: 'toggleAutoCancel',
-        enabled
-      });
-      
-      if (response && response.success) {
-        await this.updateAutoCancelStatus();
-      } else {
-        throw new Error(response?.error || 'Failed to toggle');
-      }
-      
-    } catch (error) {
-      this.elements.autoCancel.checked = !enabled;
-      this.state.notify('Failed to toggle auto-cancel', 'error');
-      if (this.elements.transferStats) {
-        this.elements.transferStats.style.display = 'none';
-      }
-    } finally {
-      this.elements.autoCancel.disabled = false;
-    }
-  }
-  
-  async updateStorageInfo() {
-    if (this.isUpdatingStorage) return;
-    this.isUpdatingStorage = true;
-
-    try {
-      const response = await chrome.runtime.sendMessage({ action: 'getStorageInfo' });
-
-      if (response && response.success) {
-        const sizeKB = (response.size / 1024).toFixed(2);
-        const sizeClass = response.size > 4500000 ? 'warning' : 'ok';
-
-        if (this.elements.storageInfo) {
-          this.elements.storageInfo.innerHTML = `
-            <span>Storage: ${sizeKB} KB (${response.items} items)</span>
-            <span class="storage-${sizeClass}">${response.size > 4500000 ? '⚠️' : '✅'}</span>
-          `;
-        }
-      }
-    } catch (error) {
-      Logger.error('Settings', 'Failed to get storage info', error);
-    } finally {
-      this.isUpdatingStorage = false;
-    }
-  }
-  
-  async updateAutoCancelStatus() {
-    if (this.isUpdatingStatus) return;
-    this.isUpdatingStatus = true;
-
-    try {
-      const response = await chrome.runtime.sendMessage({ action: 'getAutoCancelStatus' });
-
-      if (response && response.success) {
-        this.elements.autoCancel.checked = response.enabled;
-        
-        if (response.enabled) {
-          let statusText = 'Active - Monitoring transfers';
-          
-          if (response.stats && response.stats.lastCheck) {
-            const secondsAgo = Math.floor((Date.now() - response.stats.lastCheck) / 1000);
-            if (secondsAgo < 60) {
-              statusText = `Active - Updated ${secondsAgo}s ago`;
-            } else {
-              const minutesAgo = Math.floor(secondsAgo / 60);
-              statusText = `Active - Updated ${minutesAgo}m ago`;
-            }
-          }
-          
-          this.elements.autoCancelStatus.textContent = statusText;
-          this.elements.autoCancelStatus.className = 'status-text active';
-          
-          if (this.elements.transferStats && response.stats) {
-            this.elements.transferStats.style.display = 'grid';
-            this.elements.statTotal.textContent = response.stats.total || 0;
-            this.elements.statCompleted.textContent = response.stats.completed || 0;
-            this.elements.statSeeding.textContent = response.stats.seeding || 0;
-            
-            const newCancelledCount = response.stats.cancelled || 0;
-            if (newCancelledCount > this.lastCancelledCount) {
-              this.elements.statCancelled.textContent = newCancelledCount;
-              this.elements.statCancelled.style.animation = 'flash 0.5s';
-              setTimeout(() => {
-                if (this.elements.statCancelled) {
-                  this.elements.statCancelled.style.animation = '';
-                }
-              }, 500);
-            } else {
-              this.elements.statCancelled.textContent = newCancelledCount;
-            }
-            this.lastCancelledCount = newCancelledCount;
-          }
-          
-          if (!this.statsInterval) {
-            this.statsInterval = setInterval(() => this.updateAutoCancelStatus(), 3000);
-          }
-        } else {
-          this.elements.autoCancelStatus.textContent = 'Inactive';
-          this.elements.autoCancelStatus.className = 'status-text';
-          
-          if (this.elements.transferStats) {
-            this.elements.transferStats.style.display = 'none';
-          }
-          
-          if (this.statsInterval) {
-            clearInterval(this.statsInterval);
-            this.statsInterval = null;
-          }
-        }
-      }
-    } catch (error) {
-      Logger.error('Settings', 'Failed to get auto-cancel status', error);
-    } finally {
-      this.isUpdatingStatus = false;
-    }
-  }
-  
-  setLoading(button, loading) {
-    if (loading) {
-      button.disabled = true;
-      button.dataset.text = button.textContent;
-      button.innerHTML = '<span class="loading"></span>Loading...';
-    } else {
-      button.disabled = false;
-      button.textContent = button.dataset.text || button.textContent;
-    }
-  }
-}
-
-class DomainsComponent extends Component {
-  constructor(state) {
-    super('#domains', state);
-    this.domains = new Set();
-  }
-  
-  initialize() {
-    this.elements = {
-      input: this.$('#domainInput'),
-      addButton: this.$('#addDomainBtn'),
-      magicButton: this.$('#magicDomainBtn'),
-      tags: this.$('#domainTags'),
-      domainCount: this.$('#domainCount')
-    };
-    
-    this.attachListeners();
-    this.load();
-    
-    return this;
-  }
-  
-  attachListeners() {
-    this.on(this.elements.addButton, 'click', this.add);
-    this.on(this.elements.magicButton, 'click', this.addCurrentDomain);
-    this.on(this.elements.input, 'keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        this.add();
-      }
-    });
-    
-    this.on(this.elements.input, 'paste', (e) => {
-      setTimeout(() => this.handlePaste(), 10);
-    });
-  }
-  
-  async load() {
-    try {
-      const response = await chrome.runtime.sendMessage({ action: 'getWhitelist' });
-      
-      if (response.success) {
-        this.domains.clear();
-        this.elements.tags.innerHTML = '';
-        
-        if (response.domains.length === 0) {
-          this.showEmpty();
-        } else {
-          response.domains.forEach(domain => {
-            this.domains.add(domain);
-            this.createTag(domain);
-          });
-        }
-        
-        this.updateCount();
-      }
-    } catch (error) {
-      this.state.notify('Failed to load domains', 'error');
-    }
-  }
-  
-  async addCurrentDomain() {
-    try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-
-      if (!tab?.url) {
-        this.state.notify('Cannot detect current domain', 'error');
-        return;
-      }
-
-      // Check for special URLs that can't be whitelisted
-      if (tab.url.startsWith('chrome://') ||
-          tab.url.startsWith('chrome-extension://') ||
-          tab.url.startsWith('edge://') ||
-          tab.url.startsWith('about:') ||
-          tab.url.startsWith('file://')) {
-        this.state.notify('Cannot whitelist browser pages', 'error');
-        return;
-      }
-
-      const url = new URL(tab.url);
-      const domain = url.hostname.replace(/^www\./, '');
-
-      if (!domain) {
-        this.state.notify('Invalid domain detected', 'error');
-        return;
-      }
-
-      const validation = Validators.domain(domain);
-
-      if (!validation.valid) {
-        this.state.notify('Invalid domain detected', 'error');
-        return;
-      }
-      
-      if (this.domains.has(validation.normalized)) {
-        this.state.notify('Domain already in list', 'warning');
-        const existingTag = this.elements.tags.querySelector(`[data-domain="${validation.normalized}"]`);
-        if (existingTag) {
-          existingTag.classList.add('highlight');
-          setTimeout(() => existingTag.classList.remove('highlight'), 1000);
-        }
-        return;
-      }
-      
-      this.domains.add(validation.normalized);
-      
-      if (this.domains.size === 1) {
-        this.elements.tags.innerHTML = '';
-      }
-      
-      this.createTag(validation.normalized);
-      await this.save();
-      
-      this.state.notify(`Added ${validation.normalized}`, 'success');
-      this.updateCount();
-      
-      this.elements.magicButton.classList.add('magic-success');
-      setTimeout(() => {
-        this.elements.magicButton.classList.remove('magic-success');
-      }, 500);
-      
-    } catch (error) {
-      this.state.notify('Failed to detect domain', 'error');
-      Logger.error('Domains', 'Magic add failed', error);
-    }
-  }
-  
-  async add() {
-    const input = this.elements.input.value.trim();
-    if (!input) return;
-    
-    const validation = Validators.domain(input);
-    
-    if (!validation.valid) {
-      this.state.notify(validation.error, 'error');
-      return;
-    }
-    
-    if (this.domains.has(validation.normalized)) {
-      this.state.notify(CONFIG.MESSAGES.ERROR.DOMAIN_EXISTS, 'warning');
-      return;
-    }
-    
-    this.domains.add(validation.normalized);
-    
-    if (this.domains.size === 1) {
-      this.elements.tags.innerHTML = '';
-    }
-    
-    this.createTag(validation.normalized);
-    this.elements.input.value = '';
-    
-    await this.save();
-    this.state.notify(CONFIG.MESSAGES.SUCCESS.ADDED, 'success');
-    this.updateCount();
-  }
-  
-  async remove(domain, tagElement) {
-    this.domains.delete(domain);
-    
-    tagElement.classList.add('removing');
-    setTimeout(() => {
-      tagElement.remove();
-      if (this.domains.size === 0) {
-        this.showEmpty();
-      }
-    }, 200);
-    
-    await this.save();
-    this.state.notify(CONFIG.MESSAGES.SUCCESS.REMOVED, 'success');
-    this.updateCount();
-  }
-  
-  createTag(domain) {
-    const tag = document.createElement('div');
-    tag.className = 'domain-tag';
-    tag.dataset.domain = domain;
-    
-    const icon = document.createElement('span');
-    icon.className = 'domain-icon';
-    icon.textContent = '🌐';
-    
-    const text = document.createElement('span');
-    text.className = 'domain-text';
-    text.textContent = domain;
-    
-    const removeBtn = document.createElement('button');
-    removeBtn.className = 'domain-tag-remove';
-    removeBtn.innerHTML = '×';
-    removeBtn.title = 'Remove';
-    
-    removeBtn.addEventListener('click', () => this.remove(domain, tag));
-    
-    tag.appendChild(icon);
-    tag.appendChild(text);
-    tag.appendChild(removeBtn);
-    this.elements.tags.appendChild(tag);
-    
-    setTimeout(() => tag.classList.add('show'), 10);
-  }
-  
-  showEmpty() {
-    this.elements.tags.innerHTML = '<span class="empty-text">No domains added yet. Add domains to enable Put.io icons on those sites.</span>';
-  }
-  
-  updateCount() {
-    if (this.elements.domainCount) {
-      const count = this.domains.size;
-      this.elements.domainCount.textContent = count > 0 ? `(${count})` : '';
-    }
-  }
-  
-  async save() {
-    try {
-      const response = await chrome.runtime.sendMessage({
-        action: 'updateWhitelist',
-        domains: Array.from(this.domains)
-      });
-      
-      if (!response.success) {
-        throw new Error('Failed to update domains');
-      }
-    } catch (error) {
-      this.state.notify('Failed to save domains', 'error');
-      throw error;
-    }
-  }
-  
-  async handlePaste() {
-    const text = this.elements.input.value;
-    const delimiters = /[\n,;|\s]+/;
-
-    if (delimiters.test(text)) {
-      const domains = text.split(delimiters).filter(d => d.trim());
-      let added = 0;
-
-      domains.forEach(domain => {
-        const validation = Validators.domain(domain);
-        if (validation.valid && !this.domains.has(validation.normalized)) {
-          this.domains.add(validation.normalized);
-
-          if (this.domains.size === 1) {
-            this.elements.tags.innerHTML = '';
-          }
-
-          this.createTag(validation.normalized);
-          added++;
-        }
-      });
-
-      if (added > 0) {
-        this.elements.input.value = '';
-        await this.save();
-        this.state.notify(`Added ${added} domain${added !== 1 ? 's' : ''}`, 'success');
-        this.updateCount();
-      }
-    }
-  }
-}
-
-class LogsComponent extends Component {
-  constructor(state) {
-    super('#logs', state);
-    this.filters = {
-      level: null,
-      component: null,
-      limit: 30
-    };
-  }
-  
-  initialize() {
-    this.elements = {
-      level: this.$('#logLevel'),
-      component: this.$('#logComponent'),
-      limit: this.$('#logLimit'),
-      container: this.$('#logsContainer'),
-      refreshButton: this.$('#refreshLogs'),
-      clearButton: this.$('#clearLogs')
-    };
-    
-    this.attachListeners();
-    
-    return this;
-  }
-  
-  attachListeners() {
-    this.on(this.elements.level, 'change', () => this.load());
-    this.on(this.elements.component, 'change', () => this.load());
-    this.on(this.elements.limit, 'change', () => this.load());
-    this.on(this.elements.refreshButton, 'click', () => this.load());
-    this.on(this.elements.clearButton, 'click', () => this.clear());
-  }
-  
-  async load() {
-    this.setLoading(this.elements.refreshButton, true);
-    
-    this.filters = {
-      level: this.elements.level.value || null,
-      component: this.elements.component.value || null,
-      limit: parseInt(this.elements.limit.value) || 30
-    };
-    
-    try {
-      const response = await chrome.runtime.sendMessage({
-        action: 'getLogs',
-        ...this.filters
-      });
-      
-      if (response.success) {
-        this.render(response.logs);
-      }
-    } catch (error) {
-      this.elements.container.innerHTML = '<div class="log-entry log-level-ERROR">Failed to load logs</div>';
-    } finally {
-      this.setLoading(this.elements.refreshButton, false);
-    }
-  }
-  
-  render(logs) {
-    if (logs.length === 0) {
-      this.elements.container.innerHTML = '<div class="log-entry">No logs found</div>';
-      return;
-    }
-    
-    this.elements.container.innerHTML = '';
-    
-    logs.forEach(log => {
-      const entry = document.createElement('div');
-      entry.className = `log-entry log-level-${log.level}`;
-      
-      const time = new Date(log.timestamp).toLocaleTimeString('en-US', {
-        hour12: false,
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit'
-      });
-      
-      const levelSpan = document.createElement('span');
-      levelSpan.className = 'log-level';
-      levelSpan.textContent = `[${time}] [${log.level}]`;
-      
-      const componentSpan = document.createElement('span');
-      componentSpan.className = 'log-component';
-      componentSpan.textContent = `[${log.component}]`;
-      
-      const messageSpan = document.createElement('span');
-      messageSpan.className = 'log-message';
-      messageSpan.textContent = log.message;
-      
-      entry.appendChild(levelSpan);
-      entry.appendChild(componentSpan);
-      entry.appendChild(messageSpan);
-      
-      if (log.data) {
-        const dataSpan = document.createElement('span');
-        dataSpan.className = 'log-data';
-        const dataStr = typeof log.data === 'string' ? log.data : JSON.stringify(log.data);
-        dataSpan.textContent = dataStr.substring(0, 100) + (dataStr.length > 100 ? '...' : '');
-        entry.appendChild(dataSpan);
-      }
-      
-      this.elements.container.appendChild(entry);
-    });
-  }
-  
-  async clear() {
-    if (!confirm('Clear all logs? This cannot be undone.')) return;
-    
-    this.setLoading(this.elements.clearButton, true);
-    
-    try {
-      const response = await chrome.runtime.sendMessage({ action: 'clearLogs' });
-      
-      if (response.success) {
-        this.elements.container.innerHTML = '<div class="log-entry">Logs cleared</div>';
-        this.state.notify(CONFIG.MESSAGES.SUCCESS.CLEARED, 'success');
-      }
-    } catch (error) {
-      this.state.notify('Failed to clear logs', 'error');
-    } finally {
-      this.setLoading(this.elements.clearButton, false);
-    }
-  }
-  
-  setLoading(button, loading) {
-    if (loading) {
-      button.disabled = true;
-      button.dataset.text = button.textContent;
-      button.innerHTML = '<span class="loading"></span>Loading...';
-    } else {
-      button.disabled = false;
-      button.textContent = button.dataset.text || button.textContent;
-    }
-  }
-}
-
+/**
+ * Put.io Manager - Popup Application
+ * 
+ * Features:
+ * - Real-time connection status
+ * - Auto-load logs when switching tabs
+ * - Optimized rendering with document fragments
+ * - Visibility-based polling (only when visible)
+ * - Empty states and loading skeletons
+ * - Improved history display with magnet name extraction
+ * - Keyboard navigation support
+ * - Hash-based duplicate detection display
+ */
 class PopupApp {
   constructor() {
-    this.state = {
-      ui: { activeTab: 'settings' },
-      tabHandlers: {},
-      notify: (msg, type) => {
-        chrome.runtime.sendMessage({
-          action: 'notify',
-          message: msg,
-          type: type || 'info'
-        }).catch((error) => {
-          // Log if message sending fails
-          console.warn('Failed to send notification to background:', error.message);
-        });
-      },
-      set: (key, value) => {
-        const keys = key.split('.');
-        let target = this.state;
+    this.elements = {};
+    this.historyData = [];
+    this.dataSizeKB = 0;
+    this.autoRefreshInterval = null;
+    this.currentTab = 'dashboard';
+    this.hasLoadedLogs = false;
+    this.currentOperationId = null;
+    this.currentPhase = 'IDLE';
+  }
+
+  async init() {
+    try {
+      this.cacheElements();
+      this.bindEvents();
+      this.setupKeyboardNavigation();
+      this.setOperationState('IDLE');
+      
+      await this.loadState();
+      this.setupAutoRefresh();
+      
+      Logger.info('Popup', 'Initialized');
+    } catch (e) {
+      console.error('PopupApp init failed', e);
+      document.body.innerHTML = `
+        <div class="error-state" style="padding:40px;text-align:center;color:#ef4444;">
+          <div style="font-size:32px;margin-bottom:16px;">⚠️</div>
+          <div style="font-size:14px;margin-bottom:8px;">Failed to initialize</div>
+          <div style="font-size:12px;color:#888;">Please reload the extension</div>
+        </div>
+      `;
+    }
+  }
+
+  cacheElements() {
+    this.elements = {
+      // Navigation
+      navBar: document.querySelector('.nav-bar'),
+      navItems: document.querySelectorAll('.nav-item'),
+      views: document.querySelectorAll('.view'),
+      
+      // Header
+      connectionStatus: document.getElementById('connectionStatus'),
+      
+      // Dashboard
+      quickAddInput: document.getElementById('quickAddInput'),
+      quickAddBtn: document.getElementById('quickAddBtn'),
+      dashWandBtn: document.getElementById('dashWandBtn'),
+      operationState: document.getElementById('operationState'),
+      addStatus: document.getElementById('addStatus'),
+      historyList: document.getElementById('historyList'),
+      clearHistoryBtn: document.getElementById('clearHistoryBtn'),
+      
+      // Stats
+      statTotal: document.getElementById('statTotal'),
+      statSuccess: document.getElementById('statSuccess'),
+      statCancelled: document.getElementById('statCancelled'),
+      statStorage: document.getElementById('statStorage'),
+      topSourcesList: document.getElementById('topSourcesList'),
+      
+      // Logs
+      logsContainer: document.getElementById('logsContainer'),
+      forensicContainer: document.getElementById('forensicContainer'),
+      refreshLogs: document.getElementById('refreshLogs'),
+      
+      // Settings
+      apiKeyInput: document.getElementById('apiKeyInput'),
+      saveApiKey: document.getElementById('saveApiKey'),
+      apiStatus: document.getElementById('apiStatus'),
+      whitelistInput: document.getElementById('whitelistInput'),
+      addWhitelistBtn: document.getElementById('addWhitelistBtn'),
+      whitelistContainer: document.getElementById('whitelistContainer'),
+      magicWandBtn: document.getElementById('magicWandBtn'),
+      autoCancelToggle: document.getElementById('autoCancelToggle'),
+      retentionInput: document.getElementById('retentionInput')
+    };
+  }
+
+  bindEvents() {
+    // Navigation
+    this.elements.navItems.forEach(item => {
+      item.addEventListener('click', (e) => this.switchTab(e.target.dataset.tab));
+    });
+
+    // Dashboard
+    this.elements.quickAddBtn.addEventListener('click', () => this.handleAdd());
+    this.elements.quickAddInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') this.handleAdd();
+    });
+    this.elements.dashWandBtn.addEventListener('click', () => this.grabCurrentPage());
+    this.elements.clearHistoryBtn.addEventListener('click', () => this.toggleHistoryFilter());
+
+    // Settings
+    this.elements.saveApiKey.addEventListener('click', () => this.saveApiKey());
+    this.elements.addWhitelistBtn.addEventListener('click', () => this.addDomain());
+    this.elements.whitelistInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') this.addDomain();
+    });
+    this.elements.magicWandBtn.addEventListener('click', () => this.addCurrentSite());
+    this.elements.autoCancelToggle.addEventListener('change', (e) => this.toggleAutoCancel(e.target.checked));
+    this.elements.retentionInput.addEventListener('change', (e) => this.updateRetention(e.target.value));
+
+    // Logs
+    this.elements.refreshLogs.addEventListener('click', () => this.loadLogs());
+    
+    // Listen for storage changes to update UI
+    chrome.storage.onChanged.addListener((changes) => {
+      if (changes.putio_history) {
+        this.historyData = changes.putio_history.newValue || [];
+        this.renderHistory();
+      }
+      if (changes.putioApiKey) {
+        this.updateConnectionStatus(changes.putioApiKey.newValue);
+      }
+    });
+
+    chrome.runtime.onMessage.addListener((request) => {
+      if (request.action === 'operationPhase') {
+        this.handleOperationPhase(request);
+      }
+    });
+  }
+
+  setOperationState(phase, operationId = null) {
+    this.currentPhase = phase || 'IDLE';
+    if (operationId) this.currentOperationId = operationId;
+
+    if (!this.elements.operationState) return;
+
+    const displayMap = {
+      IDLE: 'IDLE',
+      VALIDATING: 'VALIDATING INPUT',
+      FETCHING_PAGE: 'FETCHING PAGE',
+      EXTRACTING: 'EXTRACTING LINKS',
+      CHECKING_DUPES: 'CHECKING DUPLICATES',
+      SENDING: 'SENDING TO PUT.IO',
+      DUPLICATE: 'ALREADY ADDED',
+      SUCCESS: 'COMPLETED',
+      ERROR: 'FAILED'
+    };
+
+    this.elements.operationState.textContent = displayMap[this.currentPhase] || this.currentPhase;
+  }
+
+  handleOperationPhase(payload) {
+    const phase = payload.phase || 'IDLE';
+    this.setOperationState(phase, payload.operationId || null);
+
+    if (phase === 'DUPLICATE') {
+      this.showStatus(payload.message || 'Already added', 'info');
+    } else if (phase === 'ERROR') {
+      this.showStatus(payload.message || 'Request failed', 'error');
+    } else if (phase === 'SUCCESS') {
+      this.showStatus(payload.message || 'Done', 'success');
+    }
+  }
+
+  /**
+   * Setup keyboard navigation for tabs
+   */
+  setupKeyboardNavigation() {
+    const tabs = Array.from(this.elements.navItems);
+    
+    tabs.forEach((tab, index) => {
+      // Set initial tabindex
+      tab.setAttribute('tabindex', tab.classList.contains('active') ? '0' : '-1');
+      
+      tab.addEventListener('keydown', (e) => {
+        let newIndex = index;
         
-        for (let i = 0; i < keys.length - 1; i++) {
-          if (!target[keys[i]]) target[keys[i]] = {};
-          target = target[keys[i]];
+        switch (e.key) {
+          case 'ArrowRight':
+          case 'ArrowDown':
+            newIndex = (index + 1) % tabs.length;
+            break;
+          case 'ArrowLeft':
+          case 'ArrowUp':
+            newIndex = (index - 1 + tabs.length) % tabs.length;
+            break;
+          case 'Home':
+            newIndex = 0;
+            break;
+          case 'End':
+            newIndex = tabs.length - 1;
+            break;
+          default:
+            return;
         }
         
-        target[keys[keys.length - 1]] = value;
-      }
-    };
-    
-    this.components = {};
+        e.preventDefault();
+        this.switchTab(tabs[newIndex].dataset.tab);
+        tabs[newIndex].focus();
+      });
+    });
   }
-  
-  async initialize() {
-    this.components.tabs = new TabManager(this.state).initialize();
-    this.components.settings = new SettingsComponent(this.state).initialize();
-    this.components.domains = new DomainsComponent(this.state).initialize();
-    this.components.logs = new LogsComponent(this.state).initialize();
+
+  switchTab(tabName) {
+    this.currentTab = tabName;
     
-    this.state.tabHandlers = {
-      settings: () => {
-        this.components.settings.updateStorageInfo();
-        this.components.settings.updateAutoCancelStatus();
-      },
-      domains: () => this.components.domains.load(),
-      logs: () => this.components.logs.load()
-    };
+    // Update tab states
+    this.elements.navItems.forEach(tab => {
+      const isActive = tab.dataset.tab === tabName;
+      tab.classList.toggle('active', isActive);
+      tab.setAttribute('aria-selected', isActive);
+      tab.setAttribute('tabindex', isActive ? '0' : '-1');
+    });
+
+    // Update views
+    this.elements.views.forEach(view => {
+      view.classList.toggle('active', view.id === tabName);
+    });
     
-    Logger.info('PopupApp', 'Initialized');
+    // Auto-load logs when switching to logs tab
+    if (tabName === 'logs' && !this.hasLoadedLogs) {
+      this.loadLogs();
+    }
+    
+    // Refresh stats when switching to stats tab
+    if (tabName === 'stats') {
+      this.updateStats();
+    }
+  }
+
+  /**
+   * Setup visibility-based auto-refresh
+   */
+  setupAutoRefresh() {
+    // Use visibility API to poll only when visible
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (this.autoRefreshInterval) {
+          clearInterval(this.autoRefreshInterval);
+          this.autoRefreshInterval = null;
+        }
+      } else {
+        this.loadState();
+        this.autoRefreshInterval = setInterval(() => this.loadState(), CONFIG.TIMERS.POPUP_REFRESH_INTERVAL);
+      }
+    });
+
+    // Start only if visible
+    if (!document.hidden) {
+      this.autoRefreshInterval = setInterval(() => this.loadState(), CONFIG.TIMERS.POPUP_REFRESH_INTERVAL);
+    }
+    
+    // Cleanup on unload
+    window.addEventListener('unload', () => {
+      if (this.autoRefreshInterval) {
+        clearInterval(this.autoRefreshInterval);
+      }
+    });
+  }
+
+  async loadState() {
+    try {
+      const data = await chrome.storage.local.get([
+        CONFIG.STORAGE.KEYS.HISTORY,
+        CONFIG.STORAGE.KEYS.SETTINGS,
+        CONFIG.STORAGE.KEYS.API_KEY,
+        CONFIG.STORAGE.KEYS.DOMAINS
+      ]);
+
+      this.historyData = data[CONFIG.STORAGE.KEYS.HISTORY] || [];
+      const settings = data[CONFIG.STORAGE.KEYS.SETTINGS] || CONFIG.DEFAULTS.SETTINGS;
+      const apiKey = data[CONFIG.STORAGE.KEYS.API_KEY];
+      const domains = data[CONFIG.STORAGE.KEYS.DOMAINS] || [];
+
+      // Update UI
+      this.updateConnectionStatus(apiKey);
+      this.renderHistory();
+      this.elements.autoCancelToggle.checked = settings.autoCancel || false;
+      this.elements.retentionInput.value = settings.retentionDays || 7;
+      this.renderWhitelist(domains);
+      
+      // Update stats
+      await this.updateStats();
+      
+    } catch (e) {
+      console.error('Load state error', e);
+    }
+  }
+
+  /**
+   * Update connection status in header - DYNAMIC
+   */
+  updateConnectionStatus(apiKey) {
+    const statusEl = this.elements.connectionStatus;
+    const apiStatusEl = this.elements.apiStatus;
+    const apiKeyInput = this.elements.apiKeyInput;
+    
+    if (apiKey) {
+      // Connected
+      statusEl.textContent = 'ONLINE';
+      statusEl.style.borderColor = '#10b981';
+      statusEl.style.color = '#10b981';
+      
+      apiStatusEl.textContent = 'SET';
+      apiStatusEl.className = 'status-badge success';
+      
+      apiKeyInput.value = apiKey;
+    } else {
+      // Offline
+      statusEl.textContent = 'OFFLINE';
+      statusEl.style.borderColor = '#ef4444';
+      statusEl.style.color = '#ef4444';
+      
+      apiStatusEl.textContent = 'NOT SET';
+      apiStatusEl.className = 'status-badge error';
+      
+      apiKeyInput.value = '';
+    }
+  }
+
+  /**
+   * Render history with document fragment for performance
+   */
+  renderHistory() {
+    const container = this.elements.historyList;
+    
+    if (this.historyData.length === 0) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">📥</div>
+          <div class="empty-title">No transfers yet</div>
+          <div class="empty-desc">Add a magnet link to get started</div>
+        </div>
+      `;
+      return;
+    }
+
+    // Use document fragment for batch DOM update
+    const fragment = document.createDocumentFragment();
+    
+    this.historyData.forEach(item => {
+      fragment.appendChild(this.createHistoryItem(item));
+    });
+    
+    container.innerHTML = '';
+    container.appendChild(fragment);
+  }
+
+  /**
+   * Create history item element with improved display
+   */
+  createHistoryItem(item) {
+    const div = document.createElement('div');
+    div.className = 'history-item';
+    
+    const name = this.extractMagnetName(item.value);
+    const timeAgo = Utils.formatTimeAgo(item.timestamp);
+    const isDuplicate = !!item.meta?.isDuplicate;
+    const statusIcon = isDuplicate ? '≈' : (item.status === 'success' ? '✓' : '✕');
+    const hash = item.meta?.hash ? item.meta.hash.substring(0, 8) : null;
+    
+    // Build meta text with hash info
+    let metaText = timeAgo;
+    if (item.source) metaText += ` • ${item.source}`;
+    if (hash && item.status === 'success') metaText += ` • ${hash}`;
+    if (item.meta?.resultCode) metaText += ` • ${item.meta.resultCode.toUpperCase()}`;
+    if (isDuplicate) metaText += ' • DUPLICATE';
+    
+    div.innerHTML = `
+      <div class="item-icon ${item.status}">${statusIcon}</div>
+      <div class="item-content">
+        <span class="item-title" title="${Utils.sanitizeHTML(item.value)}">${Utils.sanitizeHTML(name)}</span>
+        <span class="item-meta">${metaText}</span>
+      </div>
+      <div class="item-actions">
+        <button class="action-btn copy-btn" title="Copy" data-value="${Utils.sanitizeHTML(item.value)}">📋</button>
+        ${item.status === 'error' && !item.meta?.isDuplicate ? `<button class="action-btn retry-btn" title="Retry" data-value="${Utils.sanitizeHTML(item.value)}">↻</button>` : ''}
+      </div>
+    `;
+    
+    // Bind copy button
+    const copyBtn = div.querySelector('.copy-btn');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard.writeText(item.value);
+        this.showStatus('Copied to clipboard', 'success');
+      });
+    }
+    
+    // Bind retry button
+    const retryBtn = div.querySelector('.retry-btn');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => this.handleAdd(item.value));
+    }
+    
+    return div;
+  }
+
+  /**
+   * Extract display name from magnet link
+   */
+  extractMagnetName(magnetLink) {
+    try {
+      // Try to get dn parameter
+      const url = new URL(magnetLink);
+      const dn = url.searchParams.get('dn');
+      if (dn) return decodeURIComponent(dn);
+      
+      // Fallback to hash
+      const match = magnetLink.match(/btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
+      if (match) return `Transfer ${match[1].substring(0, 8)}...`;
+      
+      // Truncate URL
+      return magnetLink.substring(0, 40) + '...';
+    } catch {
+      return magnetLink.substring(0, 40) + '...';
+    }
+  }
+
+  setQuickAddBusy(isBusy) {
+    this.elements.quickAddBtn.disabled = isBusy;
+    this.elements.quickAddInput.disabled = isBusy;
+    this.elements.dashWandBtn.disabled = isBusy;
+    this.elements.quickAddBtn.style.opacity = isBusy ? '0.7' : '1';
+  }
+
+  async handleAdd(value = null) {
+    const input = value || this.elements.quickAddInput.value.trim();
+    if (!input) return;
+
+    const operationId = `popup-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    this.currentOperationId = operationId;
+    this.setOperationState('VALIDATING', operationId);
+    this.setQuickAddBusy(true);
+    this.showStatus('Processing...', 'info', 0);
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'sendToPutio',
+        magnetLink: input,
+        source: 'popup_manual',
+        operationId
+      });
+
+      if (res.success && (res.resultCode === CONFIG.RESULTS.ACCEPTED || res.resultCode === CONFIG.RESULTS.ACCEPTED_PARTIAL)) {
+        const message = res.resultCode === CONFIG.RESULTS.ACCEPTED_PARTIAL
+          ? `Added ${res.count || 0} items (${res.duplicateCount || 0} duplicates skipped)`
+          : (res.count > 1 ? `Added ${res.count} items` : CONFIG.MESSAGES.SUCCESS.SENT);
+        this.setOperationState('SUCCESS', res.operationId || operationId);
+        this.showStatus(message, 'success');
+        this.elements.quickAddInput.value = '';
+      } else if (res.success && (res.resultCode === CONFIG.RESULTS.DUPLICATE || res.resultCode === CONFIG.RESULTS.DUPLICATE_ALL)) {
+        this.setOperationState('DUPLICATE', res.operationId || operationId);
+        this.showStatus(res.message || 'Already added', 'info');
+      } else if (res.resultCode === CONFIG.RESULTS.IN_FLIGHT) {
+        this.setOperationState('CHECKING_DUPES', res.operationId || operationId);
+        this.showStatus(res.message || 'Already processing', 'info');
+      } else {
+        this.setOperationState('ERROR', res.operationId || operationId);
+        this.showStatus(res.message || res.error || 'Failed to add', 'error');
+      }
+
+      await this.loadState();
+    } catch (e) {
+      this.setOperationState('ERROR', operationId);
+      this.showStatus(e.message || 'Request failed', 'error');
+    } finally {
+      this.setQuickAddBusy(false);
+      setTimeout(() => {
+        if (this.currentOperationId === operationId) {
+          this.setOperationState('IDLE');
+        }
+      }, 1200);
+    }
+  }
+
+  async grabCurrentPage() {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab && tab.url) {
+        this.elements.quickAddInput.value = tab.url;
+      }
+    } catch (e) {
+      this.showStatus('Could not get page URL', 'error');
+    }
+  }
+
+  toggleHistoryFilter() {
+    const btn = this.elements.clearHistoryBtn;
+    const isShowingAll = btn.textContent === 'Show All';
+    
+    if (isShowingAll) {
+      // Show all items
+      btn.textContent = 'Active Only';
+      this.renderHistoryFiltered(this.historyData);
+    } else {
+      // Show only non-duplicate items
+      btn.textContent = 'Show All';
+      const filtered = this.historyData.filter(h => !h.meta?.isDuplicate);
+      this.renderHistoryFiltered(filtered);
+    }
+  }
+
+  renderHistoryFiltered(data) {
+    const container = this.elements.historyList;
+    
+    if (data.length === 0) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">📥</div>
+          <div class="empty-title">No items</div>
+        </div>
+      `;
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    data.forEach(item => fragment.appendChild(this.createHistoryItem(item)));
+    container.innerHTML = '';
+    container.appendChild(fragment);
+  }
+
+  async updateStats() {
+    try {
+      // Get storage info
+      const storageRes = await chrome.runtime.sendMessage({ action: 'getStorageInfo' });
+      if (storageRes.success) {
+        this.dataSizeKB = (storageRes.size / 1024).toFixed(2);
+        this.elements.statStorage.textContent = `${this.dataSizeKB} KB`;
+      }
+
+      // Get auto-cancel stats
+      const autoCancelRes = await chrome.runtime.sendMessage({ action: 'getAutoCancelStatus' });
+      if (autoCancelRes.success) {
+        const stats = autoCancelRes.stats;
+        this.elements.statTotal.textContent = stats.total || 0;
+        this.elements.statCancelled.textContent = stats.cancelled || 0;
+      }
+
+      // Calculate success rate
+      const successCount = this.historyData.filter(h => h.status === 'success' && !h.meta?.isDuplicate).length;
+      const totalCount = this.historyData.filter(h => !h.meta?.isDuplicate).length;
+      this.elements.statSuccess.textContent = totalCount > 0 
+        ? Math.round((successCount / totalCount) * 100) + '%'
+        : '--';
+
+      // Render top sources
+      this.renderTopSources();
+
+    } catch (e) {
+      console.error('Stats update error', e);
+    }
+  }
+
+  renderTopSources() {
+    const sources = {};
+    this.historyData.forEach(h => {
+      const src = h.source || 'unknown';
+      sources[src] = (sources[src] || 0) + 1;
+    });
+
+    const sorted = Object.entries(sources)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5);
+
+    const container = this.elements.topSourcesList;
+    
+    if (sorted.length === 0) {
+      container.innerHTML = '<div style="color:#888;font-size:12px;">No data yet</div>';
+      return;
+    }
+
+    container.innerHTML = sorted.map(([source, count]) => `
+      <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #222;">
+        <span style="color:#ddd;">${source}</span>
+        <span style="color:#888;">${count}</span>
+      </div>
+    `).join('');
+  }
+
+  async loadLogs() {
+    try {
+      // Show loading state
+      this.elements.logsContainer.innerHTML = `
+        <div class="skeleton-item" style="background:#000;">
+          <div class="skeleton skeleton-line" style="width:100%;"></div>
+        </div>
+        <div class="skeleton-item" style="background:#000;">
+          <div class="skeleton skeleton-line" style="width:80%;"></div>
+        </div>
+        <div class="skeleton-item" style="background:#000;">
+          <div class="skeleton skeleton-line" style="width:90%;"></div>
+        </div>
+      `;
+      if (this.elements.forensicContainer) {
+        this.elements.forensicContainer.innerHTML = '<div style=\"color:#666;font-size:11px;\">Loading forensic events...</div>';
+      }
+      
+      const res = await chrome.runtime.sendMessage({ action: 'getLogs' });
+      const forensicRes = await chrome.runtime.sendMessage({ action: 'getForensicEvents', limit: 60 });
+      if (res.success) {
+        this.renderLogs(res.logs);
+        this.hasLoadedLogs = true;
+      }
+      if (forensicRes?.success) {
+        this.renderForensics(forensicRes.events || []);
+      }
+    } catch (e) {
+      this.elements.logsContainer.textContent = 'Failed to load logs';
+      if (this.elements.forensicContainer) {
+        this.elements.forensicContainer.textContent = 'Failed to load forensic events';
+      }
+    }
+  }
+
+  renderForensics(events) {
+    if (!this.elements.forensicContainer) return;
+
+    if (!events || events.length === 0) {
+      this.elements.forensicContainer.innerHTML = '<div style=\"color:#666;font-size:11px;\">No forensic events yet</div>';
+      return;
+    }
+
+    this.elements.forensicContainer.innerHTML = events
+      .slice(-20)
+      .reverse()
+      .map((event) => {
+        const time = new Date(event.timestamp).toLocaleTimeString();
+        const stage = Utils.sanitizeHTML(event.stage || 'stage');
+        const decision = Utils.sanitizeHTML(event.decision || 'decision');
+        const op = Utils.sanitizeHTML(event.operationId || 'n/a');
+        const reason = Utils.sanitizeHTML(event.reason || '');
+        return `<div class=\"forensic-line\">
+          <div style=\"color:#9ca3af;\">${time} • <strong>${stage}</strong> • ${decision}</div>
+          <div style=\"color:#7c7c7c;\">op: ${op}${reason ? ` • ${reason}` : ''}</div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  renderLogs(logs) {
+    if (logs.length === 0) {
+      this.elements.logsContainer.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">📋</div>
+          <div class="empty-title">No logs yet</div>
+          <div class="empty-desc">Activity will be logged here</div>
+        </div>
+      `;
+      return;
+    }
+
+    this.elements.logsContainer.innerHTML = logs.slice(-100).reverse().map(log => {
+      const time = new Date(log.timestamp).toLocaleTimeString();
+      const levelColor = log.level === 'ERROR' ? '#ef4444' : log.level === 'WARN' ? '#fcd34d' : '#888';
+      return `<div style="margin-bottom:4px;">
+        <span style="color:#666;">${time}</span>
+        <span style="color:${levelColor};">[${log.level}]</span>
+        <span style="color:#aaa;">[${log.component}]</span>
+        <span>${Utils.sanitizeHTML(log.message)}</span>
+      </div>`;
+    }).join('');
+  }
+
+  async saveApiKey() {
+    const key = this.elements.apiKeyInput.value.trim();
+    if (!key) {
+      this.showStatus('Please enter an API key', 'error');
+      return;
+    }
+
+    const validation = Validators.apiKey(key);
+    if (!validation.valid) {
+      this.showStatus(validation.error, 'error');
+      return;
+    }
+
+    try {
+      await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.API_KEY]: validation.key });
+      this.updateConnectionStatus(validation.key);
+      this.showStatus(CONFIG.MESSAGES.SUCCESS.SAVED, 'success');
+    } catch (e) {
+      this.showStatus('Failed to save API key', 'error');
+    }
+  }
+
+  async addDomain() {
+    const domain = this.elements.whitelistInput.value.trim();
+    if (!domain) return;
+
+    const validation = Validators.domain(domain);
+    if (!validation.valid) {
+      this.showStatus(validation.error, 'error');
+      return;
+    }
+
+    try {
+      const res = await chrome.runtime.sendMessage({ action: 'getWhitelist' });
+      const domains = res.success ? res.domains : [];
+      
+      if (domains.includes(validation.normalized)) {
+        this.showStatus('Domain already exists', 'error');
+        return;
+      }
+
+      domains.push(validation.normalized);
+      await chrome.runtime.sendMessage({ action: 'updateWhitelist', domains });
+      this.renderWhitelist(domains);
+      this.elements.whitelistInput.value = '';
+      this.showStatus(CONFIG.MESSAGES.SUCCESS.ADDED, 'success');
+    } catch (e) {
+      this.showStatus('Failed to add domain', 'error');
+    }
+  }
+
+  async addCurrentSite() {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab && tab.url) {
+        const url = new URL(tab.url);
+        this.elements.whitelistInput.value = url.hostname;
+        await this.addDomain();
+      }
+    } catch (e) {
+      this.showStatus('Could not add current site', 'error');
+    }
+  }
+
+  renderWhitelist(domains) {
+    if (!domains || domains.length === 0) {
+      this.elements.whitelistContainer.innerHTML = `
+        <div style="color:#888;font-size:12px;padding:8px 0;">No domains whitelisted</div>
+      `;
+      return;
+    }
+
+    this.elements.whitelistContainer.innerHTML = domains.map(domain => `
+      <span class="chip">
+        ${Utils.sanitizeHTML(domain)}
+        <span class="chip-remove" data-domain="${Utils.sanitizeHTML(domain)}">×</span>
+      </span>
+    `).join('');
+
+    // Bind remove buttons
+    this.elements.whitelistContainer.querySelectorAll('.chip-remove').forEach(btn => {
+      btn.addEventListener('click', () => this.removeDomain(btn.dataset.domain));
+    });
+  }
+
+  async removeDomain(domain) {
+    try {
+      const res = await chrome.runtime.sendMessage({ action: 'getWhitelist' });
+      const domains = res.success ? res.domains : [];
+      const filtered = domains.filter(d => d !== domain);
+      
+      await chrome.runtime.sendMessage({ action: 'updateWhitelist', domains: filtered });
+      this.renderWhitelist(filtered);
+      this.showStatus(CONFIG.MESSAGES.SUCCESS.REMOVED, 'success');
+    } catch (e) {
+      this.showStatus('Failed to remove domain', 'error');
+    }
+  }
+
+  async toggleAutoCancel(enabled) {
+    try {
+      await chrome.runtime.sendMessage({ action: 'toggleAutoCancel', enabled });
+      this.showStatus(enabled ? CONFIG.MESSAGES.SUCCESS.ENABLED : CONFIG.MESSAGES.SUCCESS.DISABLED, 'success');
+    } catch (e) {
+      this.showStatus('Failed to update setting', 'error');
+      this.elements.autoCancelToggle.checked = !enabled;
+    }
+  }
+
+  async updateRetention(days) {
+    const value = parseInt(days, 10);
+    if (isNaN(value) || value < 1 || value > 30) {
+      this.showStatus('Retention must be 1-30 days', 'error');
+      this.elements.retentionInput.value = 7;
+      return;
+    }
+
+    try {
+      await chrome.runtime.sendMessage({
+        action: 'updateSettings',
+        settings: { retentionDays: value }
+      });
+      this.showStatus(CONFIG.MESSAGES.SUCCESS.SAVED, 'success');
+    } catch (e) {
+      this.showStatus('Failed to update retention', 'error');
+    }
+  }
+
+  showStatus(message, type = 'info', duration = 3000) {
+    const statusEl = this.elements.addStatus;
+    
+    statusEl.textContent = message;
+    statusEl.style.color = type === 'error' ? 'var(--error)' : 
+                           type === 'success' ? 'var(--success)' : 
+                           'var(--text-muted)';
+    
+    // Clear after duration (if not 0)
+    if (duration > 0) {
+      setTimeout(() => {
+        statusEl.textContent = '';
+      }, duration);
+    }
   }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-  const app = new PopupApp();
-  app.initialize();
-
-  // Cleanup on popup close
-  window.addEventListener('unload', () => {
-    Object.values(app.components).forEach(component => {
-      if (component && typeof component.destroy === 'function') {
-        component.destroy();
-      }
-    });
-  });
-});
+// Initialize popup
+const app = new PopupApp();
+document.addEventListener('DOMContentLoaded', () => app.init());
