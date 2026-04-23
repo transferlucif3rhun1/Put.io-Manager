@@ -8,6 +8,7 @@ const jsFiles = [
   'state.js',
   'shared.js',
   'smart_handler.js',
+  'idb_store.js',
   'config.js',
   'constants.js'
 ];

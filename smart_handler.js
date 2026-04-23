@@ -4,15 +4,137 @@
  * Unified pipeline:
  * classify -> resolve identity -> dedupe gate -> submit -> commit
  */
+const SmartHandlerSessionState = typeof SessionState !== 'undefined'
+    ? SessionState
+    : {
+        async get(key) {
+            const stored = await StorageBridge.get(key);
+            return stored?.[key];
+        },
+        async set(key, value) {
+            await StorageBridge.set({ [key]: value });
+        }
+    };
+
+class PersistentSet {
+    constructor(sessionKey) {
+        this._key = sessionKey;
+        this._cache = new Set();
+        this._loaded = false;
+        this._loading = null;
+        this._pending = Promise.resolve();
+    }
+
+    async _ensureLoaded() {
+        if (this._loaded) return;
+
+        if (!this._loading) {
+            this._loading = (async () => {
+                const items = await SmartHandlerSessionState.get(this._key) || [];
+                this._cache = new Set(Array.isArray(items) ? items : []);
+                this._loaded = true;
+            })().finally(() => {
+                this._loading = null;
+            });
+        }
+
+        await this._loading;
+    }
+
+    async _mutate(operation) {
+        const run = this._pending.then(async () => {
+            await this._ensureLoaded();
+            return operation();
+        });
+
+        this._pending = run.catch(() => {});
+        return run;
+    }
+
+    async add(value) {
+        return this._mutate(async () => {
+            const sizeBefore = this._cache.size;
+            this._cache.add(value);
+            await this._persist();
+            return this._cache.size !== sizeBefore;
+        });
+    }
+
+    async addIfAbsent(value) {
+        return this._mutate(async () => {
+            if (this._cache.has(value)) {
+                return false;
+            }
+
+            this._cache.add(value);
+            await this._persist();
+            return true;
+        });
+    }
+
+    async delete(value) {
+        return this._mutate(async () => {
+            const existed = this._cache.delete(value);
+            await this._persist();
+            return existed;
+        });
+    }
+
+    async has(value) {
+        await this._ensureLoaded();
+        await this._pending;
+        return this._cache.has(value);
+    }
+
+    async _persist() {
+        await SmartHandlerSessionState.set(this._key, [...this._cache]);
+    }
+
+    get size() {
+        return this._cache.size;
+    }
+}
+
+class Semaphore {
+    constructor(max) {
+        this._max = Math.max(1, max || 1);
+        this._current = 0;
+        this._queue = [];
+    }
+
+    acquire() {
+        return new Promise(resolve => {
+            if (this._current < this._max) {
+                this._current++;
+                resolve();
+                return;
+            }
+
+            this._queue.push(resolve);
+        });
+    }
+
+    release() {
+        if (this._current > 0) {
+            this._current--;
+        }
+
+        if (this._queue.length > 0) {
+            this._current++;
+            const next = this._queue.shift();
+            if (next) {
+                next();
+            }
+        }
+    }
+}
+
 class SmartLinkHandler {
     constructor(apiService) {
         this.api = apiService;
-        this.processingInputs = new Set();
-        this.inFlightIdentities = new Set();
-        this.semaphore = {
-            count: 0,
-            queue: []
-        };
+        this.processingInputs = new PersistentSet('smartHandler_processingInputs');
+        this.inFlightIdentities = new PersistentSet('smartHandler_inFlightIdentities');
+        this._semaphore = new Semaphore(CONFIG.LIMITS?.MAX_CONCURRENT_REQUESTS || 3);
     }
 
     createOperationId() {
@@ -37,20 +159,23 @@ class SmartLinkHandler {
         try {
             await Utils.recordForensicEvent(event);
         } catch (e) {
-            Logger.warn('SmartHandler', 'Failed forensic event', e.message);
+            Logger.warn('SmartHandler', 'Failed pipeline event', e.message);
         }
     }
 
-    reserveIdentity(identityKey) {
-        if (!identityKey) return false;
-        if (this.inFlightIdentities.has(identityKey)) return false;
-        this.inFlightIdentities.add(identityKey);
-        return true;
+    async reserveProcessingInput(inputKey) {
+        if (!inputKey) return false;
+        return this.processingInputs.addIfAbsent(inputKey);
     }
 
-    releaseIdentity(identityKey) {
+    async reserveIdentity(identityKey) {
+        if (!identityKey) return false;
+        return this.inFlightIdentities.addIfAbsent(identityKey);
+    }
+
+    async releaseIdentity(identityKey) {
         if (!identityKey) return;
-        this.inFlightIdentities.delete(identityKey);
+        await this.inFlightIdentities.delete(identityKey);
     }
 
     isMagnet(input) {
@@ -145,7 +270,7 @@ class SmartLinkHandler {
 
         this.emitPhase(onPhase, 'CHECKING_DUPES', { identityKey, operationId });
 
-        if (this.inFlightIdentities.has(identityKey)) {
+        if (await this.inFlightIdentities.has(identityKey)) {
             await this.recordForensic({
                 operationId,
                 stage: 'dedupe',
@@ -228,7 +353,7 @@ class SmartLinkHandler {
             });
         }
 
-        if (this.processingInputs.has(normalizedInput)) {
+        if (!await this.reserveProcessingInput(normalizedInput)) {
             return this.buildResult({
                 success: false,
                 resultCode: CONFIG.RESULTS.IN_FLIGHT,
@@ -236,8 +361,6 @@ class SmartLinkHandler {
                 operationId
             });
         }
-
-        this.processingInputs.add(normalizedInput);
 
         try {
             this.emitPhase(onPhase, 'VALIDATING', { operationId });
@@ -277,7 +400,7 @@ class SmartLinkHandler {
                 operationId
             });
         } finally {
-            this.processingInputs.delete(normalizedInput);
+            await this.processingInputs.delete(normalizedInput);
             await Utils.clearProcessingState();
         }
     }
@@ -330,7 +453,7 @@ class SmartLinkHandler {
             }
         });
 
-        if (!this.reserveIdentity(identityKey)) {
+        if (!await this.reserveIdentity(identityKey)) {
             return this.buildResult({
                 success: false,
                 resultCode: CONFIG.RESULTS.IN_FLIGHT,
@@ -411,7 +534,8 @@ class SmartLinkHandler {
                 extra: { identityKey }
             });
         } finally {
-            this.releaseIdentity(identityKey);
+            await this.processingInputs.delete(magnet);
+            await this.releaseIdentity(identityKey);
         }
     }
 
@@ -459,7 +583,7 @@ class SmartLinkHandler {
             }
         });
 
-        if (!this.reserveIdentity(hashedUrl.key)) {
+        if (!await this.reserveIdentity(hashedUrl.key)) {
             return this.buildResult({
                 success: false,
                 resultCode: CONFIG.RESULTS.IN_FLIGHT,
@@ -531,7 +655,8 @@ class SmartLinkHandler {
                 extra: { identityKey: hashedUrl.key }
             });
         } finally {
-            this.releaseIdentity(hashedUrl.key);
+            await this.processingInputs.delete(url);
+            await this.releaseIdentity(hashedUrl.key);
         }
     }
 
@@ -580,7 +705,7 @@ class SmartLinkHandler {
             }
         });
 
-        if (!this.reserveIdentity(hashedUrl.key)) {
+        if (!await this.reserveIdentity(hashedUrl.key)) {
             return this.buildResult({
                 success: false,
                 resultCode: CONFIG.RESULTS.IN_FLIGHT,
@@ -760,7 +885,8 @@ class SmartLinkHandler {
                 extra: { identityKey: hashedUrl.key }
             });
         } finally {
-            this.releaseIdentity(hashedUrl.key);
+            await this.processingInputs.delete(url);
+            await this.releaseIdentity(hashedUrl.key);
         }
     }
 
@@ -874,139 +1000,170 @@ class SmartLinkHandler {
         });
     }
 
-    async handleMagnetsParallel(magnets, source, context = {}) {
-        const maxConcurrent = CONFIG.LIMITS.MAX_CONCURRENT_REQUESTS;
+    async processParallelItem(item, source, context = {}) {
+        const inputKey = (item || '').trim();
+        let identityKey = null;
+        let hash = null;
 
-        const processWithLimit = async (item) => {
-            while (this.semaphore.count >= maxConcurrent) {
-                await new Promise(resolve => this.semaphore.queue.push(resolve));
+        if (!inputKey) {
+            return {
+                success: false,
+                resultCode: CONFIG.RESULTS.ERROR,
+                error: 'empty_item'
+            };
+        }
+
+        await this.processingInputs.add(inputKey);
+
+        try {
+            if (this.isMagnet(inputKey)) {
+                hash = Utils.extractMagnetHash(inputKey);
+                if (!hash) {
+                    return {
+                        success: false,
+                        resultCode: CONFIG.RESULTS.ERROR,
+                        error: 'invalid_magnet'
+                    };
+                }
+                identityKey = `ih:${hash}`;
+            } else {
+                const hashedUrl = await Utils.hashUrl(inputKey);
+                if (!hashedUrl) {
+                    return {
+                        success: false,
+                        resultCode: CONFIG.RESULTS.ERROR,
+                        error: 'invalid_url'
+                    };
+                }
+                identityKey = hashedUrl.key;
             }
-            this.semaphore.count++;
 
-            let identityKey = null;
-            let hash = null;
-
-            try {
-                const value = (item || '').trim();
-                if (!value) {
-                    return { success: false, resultCode: CONFIG.RESULTS.ERROR, error: 'empty_item' };
-                }
-
-                if (this.isMagnet(value)) {
-                    hash = Utils.extractMagnetHash(value);
-                    if (!hash) {
-                        return { success: false, resultCode: CONFIG.RESULTS.ERROR, error: 'invalid_magnet' };
-                    }
-                    identityKey = `ih:${hash}`;
-                } else {
-                    const hashedUrl = await Utils.hashUrl(value);
-                    if (!hashedUrl) {
-                        return { success: false, resultCode: CONFIG.RESULTS.ERROR, error: 'invalid_url' };
-                    }
-                    identityKey = hashedUrl.key;
-                }
-
-                if (this.inFlightIdentities.has(identityKey)) {
-                    return {
-                        success: false,
-                        resultCode: CONFIG.RESULTS.DUPLICATE,
-                        identityKey,
-                        hash,
-                        error: 'in_flight_duplicate'
-                    };
-                }
-
-                if (await Utils.isIdentityDuplicate(identityKey)) {
-                    return {
-                        success: false,
-                        resultCode: CONFIG.RESULTS.DUPLICATE,
-                        identityKey,
-                        hash,
-                        error: 'duplicate'
-                    };
-                }
-
-                if (!this.reserveIdentity(identityKey)) {
-                    return {
-                        success: false,
-                        resultCode: CONFIG.RESULTS.DUPLICATE,
-                        identityKey,
-                        hash,
-                        error: 'in_flight_duplicate'
-                    };
-                }
-
-                await requestDeduplicator.dedupe(`identity:${identityKey}`, async () => {
-                    await this.api.sendMagnet(value);
-                });
-
-                await Utils.markIdentitySubmitted(identityKey, {
-                    source,
-                    status: 'success'
-                });
-
-                if (hash) {
-                    await Utils.markMagnetSubmitted(hash, source);
-                }
-
-                if (context.parentUrlKey) {
-                    await Utils.linkIdentityKeys(context.parentUrlKey, [identityKey]);
-                    await Utils.linkIdentityKeys(identityKey, [context.parentUrlKey]);
-                    await Utils.addUrlLink(context.parentUrlKey, identityKey);
-                }
-
-                return {
-                    success: true,
-                    resultCode: CONFIG.RESULTS.ACCEPTED,
-                    identityKey,
-                    hash
-                };
-            } catch (error) {
+            if (await this.inFlightIdentities.has(identityKey)) {
                 return {
                     success: false,
-                    resultCode: CONFIG.RESULTS.ERROR,
+                    resultCode: CONFIG.RESULTS.DUPLICATE,
                     identityKey,
                     hash,
-                    error: error.message
+                    error: 'in_flight_duplicate'
                 };
-            } finally {
-                if (identityKey) this.releaseIdentity(identityKey);
-                this.semaphore.count--;
-                const next = this.semaphore.queue.shift();
-                if (next) next();
             }
-        };
 
-        const uniqueItems = [...new Set(magnets || [])];
-        const settled = await Promise.allSettled(uniqueItems.map(processWithLimit));
-
-        const results = [];
-        for (const item of settled) {
-            if (item.status === 'fulfilled') {
-                results.push(item.value);
-            } else {
-                results.push({
+            if (await Utils.isIdentityDuplicate(identityKey)) {
+                return {
                     success: false,
-                    resultCode: CONFIG.RESULTS.ERROR,
-                    error: item.reason?.message || 'Unknown error'
-                });
+                    resultCode: CONFIG.RESULTS.DUPLICATE,
+                    identityKey,
+                    hash,
+                    error: 'duplicate'
+                };
             }
+
+            if (!await this.reserveIdentity(identityKey)) {
+                return {
+                    success: false,
+                    resultCode: CONFIG.RESULTS.DUPLICATE,
+                    identityKey,
+                    hash,
+                    error: 'in_flight_duplicate'
+                };
+            }
+
+            await requestDeduplicator.dedupe(`identity:${identityKey}`, async () => {
+                await this.api.sendMagnet(inputKey);
+            });
+
+            await Utils.markIdentitySubmitted(identityKey, {
+                source,
+                status: 'success'
+            });
+
+            if (hash) {
+                await Utils.markMagnetSubmitted(hash, source);
+            }
+
+            if (context.parentUrlKey) {
+                await Utils.linkIdentityKeys(context.parentUrlKey, [identityKey]);
+                await Utils.linkIdentityKeys(identityKey, [context.parentUrlKey]);
+                await Utils.addUrlLink(context.parentUrlKey, identityKey);
+            }
+
+            return {
+                success: true,
+                resultCode: CONFIG.RESULTS.ACCEPTED,
+                identityKey,
+                hash
+            };
+        } catch (error) {
+            return {
+                success: false,
+                resultCode: CONFIG.RESULTS.ERROR,
+                identityKey,
+                hash,
+                error: error.message
+            };
+        } finally {
+            await this.processingInputs.delete(inputKey);
+            await this.releaseIdentity(identityKey);
         }
+    }
+
+    async handleMagnetsParallel(magnets, source, context = {}) {
+        const concurrency = CONFIG.LIMITS?.MAX_CONCURRENT_REQUESTS || 3;
+        const uniqueItems = [...new Set(magnets || [])];
+        const results = new Array(uniqueItems.length);
+        const queue = uniqueItems.map((item, index) => ({ item, index }));
+        const workers = [];
+
+        for (let i = 0; i < Math.min(concurrency, queue.length); i++) {
+            workers.push((async () => {
+                while (queue.length > 0) {
+                    const nextItem = queue.shift();
+                    if (!nextItem) {
+                        break;
+                    }
+
+                    const { item, index } = nextItem;
+
+                    try {
+                        await this._semaphore.acquire();
+                        try {
+                            const result = await this.processParallelItem(item, source, context);
+                            results[index] = result;
+                        } finally {
+                            this._semaphore.release();
+                        }
+                    } catch (error) {
+                        results[index] = {
+                            success: false,
+                            resultCode: CONFIG.RESULTS.ERROR,
+                            error: error.message || 'Unknown error'
+                        };
+                    }
+                }
+            })());
+        }
+
+        await Promise.all(workers);
 
         return results;
     }
 
     extractMagnets(html) {
-        const matches = html.match(CONFIG.REGEX.MAGNET_EXTRACT) || [];
-        const unique = [...new Set(matches)];
+        const magnetPattern = new RegExp(
+            CONFIG.REGEX.MAGNET_EXTRACT.source,
+            CONFIG.REGEX.MAGNET_EXTRACT.flags
+        );
 
-        // Also look for .torrent links
-        const torrentMatches = html.match(/href=["'](https?:\/\/[^"']+\.torrent)/gi) || [];
-        const torrents = torrentMatches.map(m => {
-            const urlMatch = m.match(/href=["'](.*)/);
-            return urlMatch && urlMatch[1] ? urlMatch[1] : null;
+        const magnets = Array.from(html.matchAll(magnetPattern), match => {
+            const candidate = match[0]?.match(/^[^<>"']+/)?.[0] || match[0];
+            return Validators.magnet(candidate).valid ? candidate : null;
         }).filter(Boolean);
 
-        return [...unique, ...torrents];
+        const torrents = Array.from(
+            html.matchAll(/href\s*=\s*["'](https?:\/\/[^"'<>]+\.torrent(?:\?[^"'<>]*)?)["']/gi),
+            match => match[1]
+        );
+
+        return [...new Set([...magnets, ...torrents])];
     }
 }

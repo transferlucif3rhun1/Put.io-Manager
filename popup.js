@@ -14,6 +14,8 @@
 class PopupApp {
   constructor() {
     this.elements = {};
+    this.state = null;
+    this.stats = null;
     this.historyData = [];
     this.dataSizeKB = 0;
     this.autoRefreshInterval = null;
@@ -21,11 +23,18 @@ class PopupApp {
     this.hasLoadedLogs = false;
     this.currentOperationId = null;
     this.currentPhase = 'IDLE';
+    this._active = true;
+    this._loadPromise = null;
+    this._loadVersion = 0;
+    this._messageListener = null;
+    this._visibilityChangeHandler = null;
+    this._unloadHandler = null;
   }
 
   async init() {
     try {
       this.cacheElements();
+      this.injectDynamicStyles();
       this.bindEvents();
       this.setupKeyboardNavigation();
       this.setOperationState('IDLE');
@@ -74,7 +83,6 @@ class PopupApp {
       
       // Logs
       logsContainer: document.getElementById('logsContainer'),
-      forensicContainer: document.getElementById('forensicContainer'),
       refreshLogs: document.getElementById('refreshLogs'),
       
       // Settings
@@ -86,7 +94,8 @@ class PopupApp {
       whitelistContainer: document.getElementById('whitelistContainer'),
       magicWandBtn: document.getElementById('magicWandBtn'),
       autoCancelToggle: document.getElementById('autoCancelToggle'),
-      retentionInput: document.getElementById('retentionInput')
+      retentionInput: document.getElementById('retentionInput'),
+      settingsStatus: document.getElementById('settingsStatus')
     };
   }
 
@@ -116,23 +125,48 @@ class PopupApp {
 
     // Logs
     this.elements.refreshLogs.addEventListener('click', () => this.loadLogs());
-    
-    // Listen for storage changes to update UI
-    chrome.storage.onChanged.addListener((changes) => {
-      if (changes.putio_history) {
-        this.historyData = changes.putio_history.newValue || [];
-        this.renderHistory();
-      }
-      if (changes.putioApiKey) {
-        this.updateConnectionStatus(changes.putioApiKey.newValue);
-      }
-    });
 
-    chrome.runtime.onMessage.addListener((request) => {
+    this._messageListener = (request) => {
+      if (!this._active) return;
       if (request.action === 'operationPhase') {
         this.handleOperationPhase(request);
       }
-    });
+    };
+
+    chrome.runtime.onMessage.addListener(this._messageListener);
+  }
+
+  injectDynamicStyles() {
+    if (document.getElementById('popup-dynamic-styles')) {
+      return;
+    }
+
+    const style = document.createElement('style');
+    style.id = 'popup-dynamic-styles';
+    style.textContent = `
+      .transfer-retry-btn {
+        background: rgba(255, 107, 107, 0.15);
+        border: 1px solid rgba(255, 107, 107, 0.3);
+        color: #ff6b6b;
+        padding: 2px 8px;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 11px;
+        transition: all 0.2s;
+      }
+
+      .transfer-retry-btn:hover:not(:disabled),
+      .transfer-retry-btn:focus-visible:not(:disabled) {
+        background: rgba(255, 107, 107, 0.25);
+      }
+
+      .transfer-retry-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+    `;
+
+    document.head.appendChild(style);
   }
 
   setOperationState(phase, operationId = null) {
@@ -240,55 +274,115 @@ class PopupApp {
    */
   setupAutoRefresh() {
     // Use visibility API to poll only when visible
-    document.addEventListener('visibilitychange', () => {
+    this._visibilityChangeHandler = () => {
+      if (!this._active) return;
+
       if (document.hidden) {
-        if (this.autoRefreshInterval) {
-          clearInterval(this.autoRefreshInterval);
-          this.autoRefreshInterval = null;
-        }
+        this.stopAutoRefresh();
       } else {
         this.loadState();
-        this.autoRefreshInterval = setInterval(() => this.loadState(), CONFIG.TIMERS.POPUP_REFRESH_INTERVAL);
+        this.startAutoRefresh();
       }
-    });
+    };
+
+    document.addEventListener('visibilitychange', this._visibilityChangeHandler);
 
     // Start only if visible
     if (!document.hidden) {
-      this.autoRefreshInterval = setInterval(() => this.loadState(), CONFIG.TIMERS.POPUP_REFRESH_INTERVAL);
+      this.startAutoRefresh();
     }
     
     // Cleanup on unload
-    window.addEventListener('unload', () => {
-      if (this.autoRefreshInterval) {
-        clearInterval(this.autoRefreshInterval);
+    this._unloadHandler = () => {
+      this._active = false;
+      this.stopAutoRefresh();
+
+      if (this._messageListener) {
+        chrome.runtime.onMessage.removeListener(this._messageListener);
       }
-    });
+
+      if (this._visibilityChangeHandler) {
+        document.removeEventListener('visibilitychange', this._visibilityChangeHandler);
+      }
+    };
+
+    window.addEventListener('unload', this._unloadHandler);
+  }
+
+  startAutoRefresh() {
+    if (this.autoRefreshInterval || document.hidden || !this._active) {
+      return;
+    }
+
+    this.autoRefreshInterval = setInterval(() => {
+      if (!document.hidden && this._active) {
+        this.loadState();
+      }
+    }, CONFIG.TIMERS.POPUP_REFRESH_INTERVAL);
+  }
+
+  stopAutoRefresh() {
+    if (!this.autoRefreshInterval) {
+      return;
+    }
+
+    clearInterval(this.autoRefreshInterval);
+    this.autoRefreshInterval = null;
   }
 
   async loadState() {
-    try {
-      const data = await chrome.storage.local.get([
-        CONFIG.STORAGE.KEYS.HISTORY,
-        CONFIG.STORAGE.KEYS.SETTINGS,
-        CONFIG.STORAGE.KEYS.API_KEY,
-        CONFIG.STORAGE.KEYS.DOMAINS
-      ]);
+    if (!this._active) {
+      return;
+    }
 
-      this.historyData = data[CONFIG.STORAGE.KEYS.HISTORY] || [];
-      const settings = data[CONFIG.STORAGE.KEYS.SETTINGS] || CONFIG.DEFAULTS.SETTINGS;
-      const apiKey = data[CONFIG.STORAGE.KEYS.API_KEY];
-      const domains = data[CONFIG.STORAGE.KEYS.DOMAINS] || [];
+    this._loadVersion += 1;
+
+    if (this._loadPromise) {
+      return this._loadPromise;
+    }
+
+    this._loadPromise = (async () => {
+      let processedVersion = 0;
+
+      while (this._active && processedVersion < this._loadVersion) {
+        processedVersion = this._loadVersion;
+        await this._doLoad();
+      }
+    })();
+
+    try {
+      return await this._loadPromise;
+    } finally {
+      this._loadPromise = null;
+    }
+  }
+
+  async _doLoad() {
+    try {
+      const res = await chrome.runtime.sendMessage({ action: 'getPopupState' });
+      const state = res?.success ? res.state : null;
+      if (!state) {
+        throw new Error('Failed to get popup state');
+      }
+
+      if (!this._active) {
+        return;
+      }
+
+      this.state = state;
+      this.historyData = state.history || [];
+      const settings = state.settings || CONFIG.DEFAULTS.SETTINGS;
+      const domains = state.domains || [];
 
       // Update UI
-      this.updateConnectionStatus(apiKey);
+      this.updateConnectionStatus(!!state.apiKeySet);
       this.renderHistory();
       this.elements.autoCancelToggle.checked = settings.autoCancel || false;
       this.elements.retentionInput.value = settings.retentionDays || 7;
       this.renderWhitelist(domains);
-      
+
       // Update stats
-      await this.updateStats();
-      
+      await this.updateStats(state);
     } catch (e) {
       console.error('Load state error', e);
     }
@@ -297,31 +391,33 @@ class PopupApp {
   /**
    * Update connection status in header - DYNAMIC
    */
-  updateConnectionStatus(apiKey) {
+  updateConnectionStatus(apiKeySet) {
     const statusEl = this.elements.connectionStatus;
     const apiStatusEl = this.elements.apiStatus;
     const apiKeyInput = this.elements.apiKeyInput;
-    
-    if (apiKey) {
-      // Connected
+
+    if (apiKeySet) {
       statusEl.textContent = 'ONLINE';
       statusEl.style.borderColor = '#10b981';
       statusEl.style.color = '#10b981';
-      
+
       apiStatusEl.textContent = 'SET';
       apiStatusEl.className = 'status-badge success';
-      
-      apiKeyInput.value = apiKey;
+
+      // Show masked placeholder so user knows a key is saved
+      if (!apiKeyInput.value) {
+        apiKeyInput.placeholder = '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)';
+      }
     } else {
-      // Offline
       statusEl.textContent = 'OFFLINE';
       statusEl.style.borderColor = '#ef4444';
       statusEl.style.color = '#ef4444';
-      
+
       apiStatusEl.textContent = 'NOT SET';
       apiStatusEl.className = 'status-badge error';
-      
+
       apiKeyInput.value = '';
+      apiKeyInput.placeholder = 'Oauth Token';
     }
   }
 
@@ -363,6 +459,8 @@ class PopupApp {
     const name = this.extractMagnetName(item.value);
     const timeAgo = Utils.formatTimeAgo(item.timestamp);
     const isDuplicate = !!item.meta?.isDuplicate;
+    const retryTransferId = item.meta?.transferId || item.transferId || item.id || null;
+    const isRetryable = !isDuplicate && retryTransferId && ['failed', 'error'].includes(item.status);
     const statusIcon = isDuplicate ? '≈' : (item.status === 'success' ? '✓' : '✕');
     const hash = item.meta?.hash ? item.meta.hash.substring(0, 8) : null;
     
@@ -381,7 +479,7 @@ class PopupApp {
       </div>
       <div class="item-actions">
         <button class="action-btn copy-btn" title="Copy" data-value="${Utils.sanitizeHTML(item.value)}">📋</button>
-        ${item.status === 'error' && !item.meta?.isDuplicate ? `<button class="action-btn retry-btn" title="Retry" data-value="${Utils.sanitizeHTML(item.value)}">↻</button>` : ''}
+        ${isRetryable ? `<button class="action-btn retry-btn transfer-retry-btn" title="Retry transfer" type="button">↻ Retry</button>` : ''}
       </div>
     `;
     
@@ -397,7 +495,31 @@ class PopupApp {
     // Bind retry button
     const retryBtn = div.querySelector('.retry-btn');
     if (retryBtn) {
-      retryBtn.addEventListener('click', () => this.handleAdd(item.value));
+      retryBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Retrying...';
+
+        try {
+          const response = await chrome.runtime.sendMessage({
+            type: 'retryTransfer',
+            transferId: retryTransferId
+          });
+
+          if (response?.success) {
+            retryBtn.textContent = 'Retried ✓';
+            await this.loadState();
+          } else {
+            retryBtn.textContent = 'Failed ✗';
+            retryBtn.disabled = false;
+            this.showStatus(response?.error || 'Retry failed', 'error');
+          }
+        } catch (error) {
+          retryBtn.textContent = 'Error ✗';
+          retryBtn.disabled = false;
+          this.showStatus(error?.message || 'Retry failed', 'error');
+        }
+      });
     }
     
     return div;
@@ -527,46 +649,123 @@ class PopupApp {
     container.appendChild(fragment);
   }
 
-  async updateStats() {
+  computeHistoryStats(history = this.historyData) {
+    const stats = {
+      total: 0,
+      magnets: 0,
+      urls: 0,
+      files: 0,
+      pages: 0,
+      success: 0,
+      failed: 0,
+      pending: 0,
+      duplicate: 0,
+      today: 0,
+      week: 0,
+      month: 0,
+      sources: {}
+    };
+
+    const now = Date.now();
+    const ONE_DAY = 86400000;
+    const ONE_WEEK = 7 * ONE_DAY;
+    const ONE_MONTH = 30 * ONE_DAY;
+
+    for (const entry of history || []) {
+      stats.total += 1;
+
+      switch (entry.type) {
+        case 'magnet':
+          stats.magnets += 1;
+          break;
+        case 'url':
+        case 'direct_url':
+          stats.urls += 1;
+          break;
+        case 'file':
+          stats.files += 1;
+          break;
+        case 'page':
+        case 'page_parse':
+          stats.pages += 1;
+          break;
+        default:
+          break;
+      }
+
+      const isDuplicate = !!entry.meta?.isDuplicate || entry.status === 'duplicate';
+
+      if (isDuplicate) {
+        stats.duplicate += 1;
+      } else if (entry.status === 'success') {
+        stats.success += 1;
+      } else if (entry.status === 'pending') {
+        stats.pending += 1;
+      } else if (entry.status === 'failed' || entry.status === 'error') {
+        stats.failed += 1;
+      }
+
+      const timestamp = entry.timestamp || entry.ts || 0;
+      if (timestamp) {
+        const age = now - timestamp;
+        if (age <= ONE_DAY) stats.today += 1;
+        if (age <= ONE_WEEK) stats.week += 1;
+        if (age <= ONE_MONTH) stats.month += 1;
+      }
+
+      const source = entry.source || 'unknown';
+      stats.sources[source] = (stats.sources[source] || 0) + 1;
+    }
+
+    return stats;
+  }
+
+  async updateStats(popupState = null) {
     try {
-      // Get storage info
-      const storageRes = await chrome.runtime.sendMessage({ action: 'getStorageInfo' });
-      if (storageRes.success) {
-        this.dataSizeKB = (storageRes.size / 1024).toFixed(2);
-        this.elements.statStorage.textContent = `${this.dataSizeKB} KB`;
+      const historyStats = this.computeHistoryStats(popupState?.history || this.historyData);
+      this.stats = historyStats;
+
+      let stats = popupState?.stats || null;
+      let storageInfo = popupState?.storageInfo || null;
+
+      if (!storageInfo) {
+        const storageRes = await chrome.runtime.sendMessage({ action: 'getStorageInfo' });
+        if (storageRes.success) {
+          storageInfo = storageRes;
+        }
       }
 
-      // Get auto-cancel stats
-      const autoCancelRes = await chrome.runtime.sendMessage({ action: 'getAutoCancelStatus' });
-      if (autoCancelRes.success) {
-        const stats = autoCancelRes.stats;
-        this.elements.statTotal.textContent = stats.total || 0;
-        this.elements.statCancelled.textContent = stats.cancelled || 0;
+      if (storageInfo) {
+        this.dataSizeKB = (storageInfo.size / 1024).toFixed(2);
+        const modeLabel = storageInfo.mode === 'indexeddb' ? 'IDB' : 'CHROME';
+        this.elements.statStorage.textContent = `${this.dataSizeKB} KB (${modeLabel})`;
       }
 
-      // Calculate success rate
-      const successCount = this.historyData.filter(h => h.status === 'success' && !h.meta?.isDuplicate).length;
-      const totalCount = this.historyData.filter(h => !h.meta?.isDuplicate).length;
-      this.elements.statSuccess.textContent = totalCount > 0 
-        ? Math.round((successCount / totalCount) * 100) + '%'
+      if (!stats) {
+        const autoCancelRes = await chrome.runtime.sendMessage({ action: 'getAutoCancelStatus' });
+        if (autoCancelRes.success) {
+          stats = autoCancelRes.stats;
+        }
+      }
+
+      this.elements.statTotal.textContent = historyStats.total;
+      this.elements.statCancelled.textContent = stats?.cancelled || 0;
+
+      const activeCount = historyStats.total - historyStats.duplicate;
+      this.elements.statSuccess.textContent = activeCount > 0
+        ? Math.round((historyStats.success / activeCount) * 100) + '%'
         : '--';
 
-      // Render top sources
-      this.renderTopSources();
+      // Render top sources from the same pass
+      this.renderTopSources(historyStats.sources);
 
     } catch (e) {
       console.error('Stats update error', e);
     }
   }
 
-  renderTopSources() {
-    const sources = {};
-    this.historyData.forEach(h => {
-      const src = h.source || 'unknown';
-      sources[src] = (sources[src] || 0) + 1;
-    });
-
-    const sorted = Object.entries(sources)
+  renderTopSources(sourceMap = this.stats?.sources || {}) {
+    const sorted = Object.entries(sourceMap)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 5);
 
@@ -599,50 +798,15 @@ class PopupApp {
           <div class="skeleton skeleton-line" style="width:90%;"></div>
         </div>
       `;
-      if (this.elements.forensicContainer) {
-        this.elements.forensicContainer.innerHTML = '<div style=\"color:#666;font-size:11px;\">Loading forensic events...</div>';
-      }
       
       const res = await chrome.runtime.sendMessage({ action: 'getLogs' });
-      const forensicRes = await chrome.runtime.sendMessage({ action: 'getForensicEvents', limit: 60 });
       if (res.success) {
         this.renderLogs(res.logs);
         this.hasLoadedLogs = true;
       }
-      if (forensicRes?.success) {
-        this.renderForensics(forensicRes.events || []);
-      }
     } catch (e) {
       this.elements.logsContainer.textContent = 'Failed to load logs';
-      if (this.elements.forensicContainer) {
-        this.elements.forensicContainer.textContent = 'Failed to load forensic events';
-      }
     }
-  }
-
-  renderForensics(events) {
-    if (!this.elements.forensicContainer) return;
-
-    if (!events || events.length === 0) {
-      this.elements.forensicContainer.innerHTML = '<div style=\"color:#666;font-size:11px;\">No forensic events yet</div>';
-      return;
-    }
-
-    this.elements.forensicContainer.innerHTML = events
-      .slice(-20)
-      .reverse()
-      .map((event) => {
-        const time = new Date(event.timestamp).toLocaleTimeString();
-        const stage = Utils.sanitizeHTML(event.stage || 'stage');
-        const decision = Utils.sanitizeHTML(event.decision || 'decision');
-        const op = Utils.sanitizeHTML(event.operationId || 'n/a');
-        const reason = Utils.sanitizeHTML(event.reason || '');
-        return `<div class=\"forensic-line\">
-          <div style=\"color:#9ca3af;\">${time} • <strong>${stage}</strong> • ${decision}</div>
-          <div style=\"color:#7c7c7c;\">op: ${op}${reason ? ` • ${reason}` : ''}</div>
-        </div>`;
-      })
-      .join('');
   }
 
   renderLogs(logs) {
@@ -683,8 +847,15 @@ class PopupApp {
     }
 
     try {
-      await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.API_KEY]: validation.key });
-      this.updateConnectionStatus(validation.key);
+      const res = await chrome.runtime.sendMessage({
+        action: 'saveApiKey',
+        apiKey: validation.key
+      });
+      if (!res?.success) {
+        throw new Error(res?.error || 'Failed to save API key');
+      }
+      this.elements.apiKeyInput.value = '';
+      this.updateConnectionStatus(true);
       this.showStatus(CONFIG.MESSAGES.SUCCESS.SAVED, 'success');
     } catch (e) {
       this.showStatus('Failed to save API key', 'error');
@@ -798,13 +969,15 @@ class PopupApp {
   }
 
   showStatus(message, type = 'info', duration = 3000) {
-    const statusEl = this.elements.addStatus;
-    
+    const statusEl = this.currentTab === 'settings'
+      ? this.elements.settingsStatus
+      : this.elements.addStatus;
+
     statusEl.textContent = message;
-    statusEl.style.color = type === 'error' ? 'var(--error)' : 
-                           type === 'success' ? 'var(--success)' : 
+    statusEl.style.color = type === 'error' ? 'var(--error)' :
+                           type === 'success' ? 'var(--success)' :
                            'var(--text-muted)';
-    
+
     // Clear after duration (if not 0)
     if (duration > 0) {
       setTimeout(() => {

@@ -4,6 +4,7 @@ const CONFIG = Object.freeze({
     TIMEOUT: 30000,
     RETRY_ATTEMPTS: 3,
     RETRY_DELAY: 1000,
+    RETRY_ENDPOINT: '/transfers/retry',
     ENDPOINTS: {
       TRANSFERS_ADD: '/transfers/add',
       TRANSFERS_LIST: '/transfers/list',
@@ -15,7 +16,13 @@ const CONFIG = Object.freeze({
     MAX_LOGS: 500,
     MAX_TRANSFERS: 1000,
     RETENTION_DAYS: 7,
-    MAX_FORENSIC_EVENTS: 300,
+    SESSION_KEYS: {
+      PROCESSING_INPUTS: 'smartHandler_processingInputs',
+      IN_FLIGHT_IDENTITIES: 'smartHandler_inFlightIdentities',
+      CIRCUIT_BREAKER_STATE: 'circuitBreakerState',
+      SW_LAST_SUSPEND: 'swLastSuspend',
+      LOGGER_FLUSH_ALARM: '__logger_flush__'
+    },
     KEYS: {
       API_KEY: 'putioApiKey',
       HISTORY: 'putio_history',
@@ -25,8 +32,20 @@ const CONFIG = Object.freeze({
       WATCHED: 'watchedTransfers',
       LOGS: 'logs',
       IDENTITY_REGISTRY: 'putio_identity_registry',
-      URL_LINKS: 'putio_url_links',
-      FORENSIC_EVENTS: 'putio_forensic_events'
+      URL_LINKS: 'putio_url_links'
+    }
+  },
+
+  DB: {
+    NAME: 'putio_manager',
+    VERSION: 1,
+    STORES: {
+      KV: 'kv',
+      HISTORY: 'history',
+      IDENTITIES: 'identities',
+      URL_LINKS: 'urlLinks',
+      TRANSFERS: 'transfers',
+      LOGS: 'logs'
     }
   },
   
@@ -49,9 +68,10 @@ const CONFIG = Object.freeze({
   },
 
   LIMITS: {
+    MAX_CONCURRENT: 3,  // Max parallel magnet processing
     MAX_CONCURRENT_REQUESTS: 3,
     MAX_DOMAIN_LENGTH: 253,
-    MAX_NOTIFICATION_QUEUE: 10,
+    MAX_NOTIFICATION_QUEUE: 100,
     MIN_API_KEY_LENGTH: 10,
     MIN_RETENTION_DAYS: 1,
     MAX_RETENTION_DAYS: 30,
@@ -64,6 +84,16 @@ const CONFIG = Object.freeze({
     MAGNET: /^magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}/i,
     MAGNET_EXTRACT: /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"']*/gi,
     HASH: /[a-fA-F0-9]{40}/,
+    BARE_HASH: /\b([a-fA-F0-9]{40}|[A-Z2-7]{32})\b/g,
+    LABELLED_HASH: /(?:info[\s_-]?hash|torrent[\s_-]?hash|magnet[\s_-]?hash|hash)[\s:=]+([a-fA-F0-9]{40}|[A-Z2-7]{32})\b/gi,
+    DATA_ATTR_SELECTORS: [
+      '[data-magnet]',
+      '[data-torrent]',
+      '[data-magnet-link]',
+      '[data-hash]',
+      '[data-torrent-hash]',
+      '[data-info-hash]'
+    ],
     YT_DL_SUPPORTED: /(youtube|youtu\.be|twitch\.tv|vimeo\.com|soundcloud\.com|mixcloud\.com|dailymotion\.com|tiktok\.com|facebook\.com|instagram\.com|twitter\.com|x\.com|bandcamp\.com|deviantart\.com|bbc\.co\.uk)/i,
     DOMAIN: /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/,
     API_KEY: /^[A-Za-z0-9_\-]{10,}$/

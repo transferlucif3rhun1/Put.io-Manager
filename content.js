@@ -11,6 +11,34 @@
 // Constants for memory management
 const MAX_ICONS = 200;
 const ICON_CLEANUP_INTERVAL = 60000; // 1 minute
+const FALLBACK_MAGNET_EXTRACT = /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"']*/gi;
+const FALLBACK_BARE_HASH = /\b(?:[a-fA-F0-9]{40}|[2-7A-Z]{32})\b/g;
+const FALLBACK_LABELLED_HASH = /(?:info\s*hash|torrent\s*hash|magnet\s*hash|hash)\s*[:=]\s*([a-fA-F0-9]{40}|[2-7A-Z]{32})/gi;
+const FALLBACK_DATA_ATTR_SELECTORS = ['[data-magnet]', '[data-torrent]', '[data-magnet-link]', '[data-hash]'];
+
+function matchesDomain(hostname, domain) {
+  const normalizedHostname = String(hostname || '').toLowerCase();
+  const normalizedDomain = String(domain || '').trim().replace(/^\.+/, '').toLowerCase();
+  if (!normalizedHostname || !normalizedDomain) return false;
+  return normalizedHostname === normalizedDomain || normalizedHostname.endsWith('.' + normalizedDomain);
+}
+
+function getGlobalRegex(regex, fallback) {
+  const sourceRegex = regex instanceof RegExp ? regex : fallback;
+  const flags = sourceRegex.flags.includes('g') ? sourceRegex.flags : sourceRegex.flags + 'g';
+  return new RegExp(sourceRegex.source, flags);
+}
+
+function normalizeInfoHash(hash) {
+  const normalizedHash = String(hash || '').trim();
+  if (/^[a-fA-F0-9]{40}$/.test(normalizedHash)) {
+    return normalizedHash.toLowerCase();
+  }
+  if (/^[2-7A-Z]{32}$/i.test(normalizedHash)) {
+    return normalizedHash.toUpperCase();
+  }
+  return null;
+}
 
 class IconManager {
   constructor() {
@@ -187,6 +215,7 @@ class IconManager {
         imgElement.classList.add('success');
         const duplicateResult = res.resultCode === CONFIG.RESULTS.DUPLICATE || res.resultCode === CONFIG.RESULTS.DUPLICATE_ALL;
         Toaster.show(duplicateResult ? 'Already added' : (res.message || 'Sent to Put.io'), duplicateResult ? 'info' : 'success');
+        MagnetScanner.refreshSuccessfulIdentities().catch(() => {});
 
         setTimeout(() => {
           imgElement.classList.add('vanish');
@@ -227,90 +256,202 @@ class MagnetScanner {
   static activeTransfers = new Set();
   static lastUrl = location.href;
   static urlObserver = null;
-
-  static historyItemToIdentity(item) {
-    if (!item || item.status !== 'success') return null;
-    if (item.meta?.identityKey) return item.meta.identityKey;
-
-    const hash = Utils.extractMagnetHash(item.value || '');
-    if (hash) return `ih:${hash}`;
-    return null;
-  }
+  static identityRefreshInterval = null;
+  static _initialized = false;
+  static processedTextNodes = new WeakSet();
+  static processedTextNodeValues = new WeakMap();
+  static processedTextNodeResults = new WeakMap();
 
   static async start() {
-    // Fetch current history hashes/urls for deduplication
-    const historyData = await chrome.storage.local.get(['putio_history']);
-    const history = historyData.putio_history || [];
+    if (this._initialized) return;
+    this._initialized = true;
 
-    // Create lookup set (checking magnet strings directly)
-    // We only care about SUCCESSFUL transfers.
-    this.activeTransfers = new Set(
-      history
-        .map(h => this.historyItemToIdentity(h))
-        .filter(Boolean)
-    );
+    try {
+      this.lastUrl = location.href;
+      await this.refreshSuccessfulIdentities();
+      this.identityRefreshInterval = setInterval(() => {
+        if (!chrome.runtime?.id) {
+          clearInterval(this.identityRefreshInterval);
+          this.identityRefreshInterval = null;
+          return;
+        }
+        this.refreshSuccessfulIdentities().catch(() => {});
+      }, 15000);
 
-    // Listen for history updates to keep the cache fresh
-    chrome.storage.onChanged.addListener((changes) => {
-      if (changes.putio_history) {
-        this.activeTransfers = new Set(
-          (changes.putio_history.newValue || [])
-            .map(h => this.historyItemToIdentity(h))
-            .filter(Boolean)
-        );
+      this.iconMgr = new IconManager();
+      
+      const process = () => {
+        // Early exit if extension context is invalid
+        if (!chrome.runtime?.id) return;
+
+        const links = document.querySelectorAll('a[href^="magnet:"]');
+        links.forEach(link => {
+          const magnet = link.href;
+
+          // 1. Skip if already processing/injected
+          if (link.dataset.putioInjected === 'true') return;
+
+          // 2. Skip if we already transferred this successfully
+          const magnetHash = Utils.extractMagnetHash(magnet);
+          if (magnetHash && this.activeTransfers.has(`ih:${magnetHash}`)) return;
+
+          // 3. Inject
+          const icon = this.iconMgr.createIcon(magnet);
+          if (!link.parentNode) return;
+          link.parentNode.insertBefore(icon, link.nextSibling);
+          link.dataset.putioInjected = 'true';
+        });
+      };
+
+      // Initial scan
+      process();
+
+      // Get debounce delay from constants if available
+      const debounceDelay = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.DEBOUNCE_DELAY : 100;
+
+      // Debounced process function to avoid excessive calls on heavy sites
+      let debounceTimeout = null;
+      const debouncedProcess = () => {
+        if (debounceTimeout) clearTimeout(debounceTimeout);
+        debounceTimeout = setTimeout(process, debounceDelay);
+      };
+
+      // Observe DOM for dynamic content (SPAs, infinite scroll)
+      this.observer = new MutationObserver(debouncedProcess);
+      this.observer.observe(document.body, { childList: true, subtree: true });
+      
+      // Setup SPA navigation detection
+      this.setupNavigationDetection();
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+  }
+
+  static getMagnetExtractRegex() {
+    return getGlobalRegex(typeof CONFIG !== 'undefined' ? CONFIG.REGEX?.MAGNET_EXTRACT : null, FALLBACK_MAGNET_EXTRACT);
+  }
+
+  static getBareHashRegex() {
+    return getGlobalRegex(typeof CONFIG !== 'undefined' ? CONFIG.REGEX?.BARE_HASH : null, FALLBACK_BARE_HASH);
+  }
+
+  static getLabelledHashRegex() {
+    return getGlobalRegex(typeof CONFIG !== 'undefined' ? CONFIG.REGEX?.LABELLED_HASH : null, FALLBACK_LABELLED_HASH);
+  }
+
+  static addMagnetResult(results, magnetLink, source = 'unknown') {
+    if (typeof magnetLink !== 'string') return;
+    const normalizedMagnet = magnetLink.trim();
+    if (!normalizedMagnet || results.has(normalizedMagnet)) return;
+    results.set(normalizedMagnet, { source });
+  }
+
+  static addHashResult(results, hash, source = 'hash') {
+    const normalizedHash = normalizeInfoHash(hash);
+    if (!normalizedHash) return;
+    this.addMagnetResult(results, `magnet:?xt=urn:btih:${normalizedHash}`, source);
+  }
+
+  static collectValueMatches(value, results, source = 'unknown') {
+    if (typeof value !== 'string') return;
+    const candidateValue = value.trim();
+    if (!candidateValue) return;
+
+    const magnetRegex = this.getMagnetExtractRegex();
+    let magnetMatch = null;
+    while ((magnetMatch = magnetRegex.exec(candidateValue)) !== null) {
+      this.addMagnetResult(results, magnetMatch[0], source);
+    }
+
+    const labelledRegex = this.getLabelledHashRegex();
+    let labelledMatch = null;
+    while ((labelledMatch = labelledRegex.exec(candidateValue)) !== null) {
+      this.addHashResult(results, labelledMatch[1], `${source}:labelled`);
+    }
+
+    const bareHashRegex = this.getBareHashRegex();
+    let bareHashMatch = null;
+    while ((bareHashMatch = bareHashRegex.exec(candidateValue)) !== null) {
+      this.addHashResult(results, bareHashMatch[0], `${source}:hash`);
+    }
+  }
+
+  static scrapeMagnets() {
+    const results = new Map();
+
+    const magnetLinks = document.querySelectorAll('a[href^="magnet:"]');
+    magnetLinks.forEach(link => {
+      this.collectValueMatches(link.getAttribute('href') || link.href, results, 'link');
+    });
+
+    const configuredSelectors = typeof CONFIG !== 'undefined' ? CONFIG.REGEX?.DATA_ATTR_SELECTORS : null;
+    const dataSelectors = Array.isArray(configuredSelectors) && configuredSelectors.length > 0
+      ? configuredSelectors
+      : FALLBACK_DATA_ATTR_SELECTORS;
+
+    dataSelectors.forEach(selector => {
+      document.querySelectorAll(selector).forEach(el => {
+        const value = el.dataset.magnet || el.dataset.torrent || el.dataset.magnetLink || el.dataset.hash;
+        this.collectValueMatches(value, results, 'data-attribute');
+      });
+    });
+
+    const root = document.body || document.documentElement;
+    if (!root) return results;
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => {
+        const textContent = node.textContent || '';
+        if (!textContent.trim()) return NodeFilter.FILTER_REJECT;
+
+        const parentElement = node.parentElement;
+        const tag = parentElement?.tagName?.toLowerCase();
+        if (['script', 'style', 'noscript', 'textarea', 'input'].includes(tag)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+
+        if (parentElement?.closest('a[href^="magnet:"]')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+
+        return NodeFilter.FILTER_ACCEPT;
       }
     });
 
-    this.iconMgr = new IconManager();
-    
-    const process = () => {
-      // Early exit if extension context is invalid
-      if (!chrome.runtime?.id) return;
+    let currentNode = walker.nextNode();
+    while (currentNode) {
+      const textContent = currentNode.textContent || '';
+      const cachedValue = this.processedTextNodeValues.get(currentNode);
+      if (this.processedTextNodes.has(currentNode) && cachedValue === textContent) {
+        const cachedResults = this.processedTextNodeResults.get(currentNode) || [];
+        cachedResults.forEach(magnet => this.addMagnetResult(results, magnet, 'text:cached'));
+        currentNode = walker.nextNode();
+        continue;
+      }
 
-      const links = document.querySelectorAll('a[href^="magnet:"]');
-      links.forEach(link => {
-        const magnet = link.href;
+      const nodeResults = new Map();
+      this.collectValueMatches(textContent, nodeResults, 'text');
+      const cachedResults = Array.from(nodeResults.keys());
 
-        // 1. Skip if already processing/injected
-        if (link.dataset.putioInjected === 'true') return;
+      this.processedTextNodes.add(currentNode);
+      this.processedTextNodeValues.set(currentNode, textContent);
+      this.processedTextNodeResults.set(currentNode, cachedResults);
+      cachedResults.forEach(magnet => this.addMagnetResult(results, magnet, 'text'));
+      currentNode = walker.nextNode();
+    }
 
-        // 2. Skip if we already transferred this successfully
-        const magnetHash = Utils.extractMagnetHash(magnet);
-        if (magnetHash && this.activeTransfers.has(`ih:${magnetHash}`)) return;
-
-        // 3. Inject
-        const icon = this.iconMgr.createIcon(magnet);
-        if (!link.parentNode) return;
-        link.parentNode.insertBefore(icon, link.nextSibling);
-        link.dataset.putioInjected = 'true';
-      });
-    };
-
-    // Initial scan
-    process();
-
-    // Get debounce delay from constants if available
-    const debounceDelay = typeof ANIMATIONS !== 'undefined' ? ANIMATIONS.DEBOUNCE_DELAY : 100;
-
-    // Debounced process function to avoid excessive calls on heavy sites
-    let debounceTimeout = null;
-    const debouncedProcess = () => {
-      if (debounceTimeout) clearTimeout(debounceTimeout);
-      debounceTimeout = setTimeout(process, debounceDelay);
-    };
-
-    // Observe DOM for dynamic content (SPAs, infinite scroll)
-    this.observer = new MutationObserver(debouncedProcess);
-    this.observer.observe(document.body, { childList: true, subtree: true });
-    
-    // Setup SPA navigation detection
-    this.setupNavigationDetection();
+    return results;
   }
   
   /**
    * Detect client-side navigation (SPA) and clean up icons
    */
   static setupNavigationDetection() {
+    if (this.urlObserver) {
+      this.urlObserver.disconnect();
+    }
+
     // Use MutationObserver to detect URL changes (common in SPAs)
     this.urlObserver = new MutationObserver(() => {
       if (location.href !== this.lastUrl) {
@@ -323,6 +464,9 @@ class MagnetScanner {
         document.querySelectorAll('[data-putio-injected]').forEach(el => {
           delete el.dataset.putioInjected;
         });
+        this.processedTextNodes = new WeakSet();
+        this.processedTextNodeValues = new WeakMap();
+        this.processedTextNodeResults = new WeakMap();
       }
     });
     
@@ -338,6 +482,23 @@ class MagnetScanner {
       this.urlObserver.disconnect();
       this.urlObserver = null;
     }
+    if (this.identityRefreshInterval) {
+      clearInterval(this.identityRefreshInterval);
+      this.identityRefreshInterval = null;
+    }
+    this._initialized = false;
+    this.processedTextNodes = new WeakSet();
+    this.processedTextNodeValues = new WeakMap();
+    this.processedTextNodeResults = new WeakMap();
+  }
+
+  static async refreshSuccessfulIdentities() {
+    if (!chrome.runtime?.id) return;
+    const response = await chrome.runtime.sendMessage({ action: 'getSuccessfulIdentities' });
+    if (!response?.success || !Array.isArray(response.identities)) {
+      return;
+    }
+    this.activeTransfers = new Set(response.identities.filter(Boolean));
   }
 }
 
@@ -420,17 +581,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     Toaster.show(request.message, request.type);
   }
   if (request.action === 'scrapeMagnets') {
-    const magnets = [];
-    document.querySelectorAll('a[href^="magnet:"]').forEach(link => {
-      magnets.push(link.href);
-    });
-    // Also try to find magnets in page source
-    const pageContent = document.documentElement.innerHTML;
-    const matches = pageContent.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s"']*/gi) || [];
-    matches.forEach(m => {
-      if (!magnets.includes(m)) magnets.push(m);
-    });
-    sendResponse({ success: true, magnets });
+    try {
+      const magnets = Array.from(MagnetScanner.scrapeMagnets().keys());
+      sendResponse({ success: true, magnets });
+    } catch (error) {
+      console.error('[Put.io] Magnet scrape failed:', error);
+      sendResponse({ success: false, magnets: [], error: error.message || 'Scrape failed' });
+    }
     return true;
   }
 });
@@ -445,7 +602,7 @@ async function init() {
     let shouldInject = false;
     if (res && res.success && Array.isArray(res.domains)) {
       const hostname = window.location.hostname;
-      shouldInject = res.domains.some(d => hostname.includes(d));
+      shouldInject = res.domains.some(d => matchesDomain(hostname, d));
     }
 
     // --- DEBUG OVERRIDE ---
@@ -468,6 +625,7 @@ let orphanCheckInterval = setInterval(() => {
     MagnetScanner.stop();
     clearInterval(orphanCheckInterval);
     orphanCheckInterval = null;
+    return;
   }
 }, 5000);
 

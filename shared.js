@@ -8,6 +8,224 @@ class ExtensionError extends Error {
   }
 }
 
+class StorageBridge {
+  static isServiceWorkerContext() {
+    return typeof ServiceWorkerGlobalScope !== 'undefined' &&
+      typeof self !== 'undefined' &&
+      self instanceof ServiceWorkerGlobalScope;
+  }
+
+  static getRouter() {
+    if (typeof self !== 'undefined' && self.__storageRouter) {
+      return self.__storageRouter;
+    }
+    return null;
+  }
+
+  static async proxy(method, args = []) {
+    if (!chrome?.runtime?.id || typeof chrome.runtime.sendMessage !== 'function') {
+      throw new Error('No background storage gateway available');
+    }
+
+    const response = await chrome.runtime.sendMessage({
+      action: 'storageProxy',
+      method,
+      args
+    });
+
+    if (!response?.success) {
+      throw new Error(response?.error || 'Storage proxy failed');
+    }
+
+    return response.data;
+  }
+
+  static async get(keys) {
+    const router = this.getRouter();
+    if (router) return router.get(keys);
+    if (this.isServiceWorkerContext()) {
+      return chrome.storage.local.get(keys);
+    }
+
+    try {
+      return await this.proxy('get', [keys]);
+    } catch (e) {
+      console.warn('[StorageBridge] Proxy get failed, falling back to chrome.storage:', e?.message || e);
+      return chrome.storage.local.get(keys);
+    }
+  }
+
+  static async set(values) {
+    const router = this.getRouter();
+    if (router) return router.set(values);
+    if (this.isServiceWorkerContext()) {
+      return chrome.storage.local.set(values);
+    }
+
+    try {
+      return await this.proxy('set', [values]);
+    } catch (e) {
+      console.warn('[StorageBridge] Proxy set failed, falling back to chrome.storage:', e?.message || e);
+      return chrome.storage.local.set(values);
+    }
+  }
+
+  static async remove(keys) {
+    const router = this.getRouter();
+    if (router) return router.remove(keys);
+    if (this.isServiceWorkerContext()) {
+      return chrome.storage.local.remove(keys);
+    }
+
+    try {
+      return await this.proxy('remove', [keys]);
+    } catch (e) {
+      console.warn('[StorageBridge] Proxy remove failed, falling back to chrome.storage:', e?.message || e);
+      return chrome.storage.local.remove(keys);
+    }
+  }
+
+  static async clear() {
+    const router = this.getRouter();
+    if (router) return router.clear();
+    if (this.isServiceWorkerContext()) {
+      return chrome.storage.local.clear();
+    }
+
+    try {
+      return await this.proxy('clear', []);
+    } catch (e) {
+      console.warn('[StorageBridge] Proxy clear failed, falling back to chrome.storage:', e?.message || e);
+      return chrome.storage.local.clear();
+    }
+  }
+
+  static async getAll() {
+    const router = this.getRouter();
+    if (router) return router.getAll();
+    if (this.isServiceWorkerContext()) {
+      return chrome.storage.local.get(null);
+    }
+
+    try {
+      return await this.proxy('getAll', []);
+    } catch (e) {
+      console.warn('[StorageBridge] Proxy getAll failed, falling back to chrome.storage:', e?.message || e);
+      return chrome.storage.local.get(null);
+    }
+  }
+
+  static async estimateUsage() {
+    const router = this.getRouter();
+    if (router && typeof router.estimateUsage === 'function') {
+      return router.estimateUsage();
+    }
+    if (this.isServiceWorkerContext()) {
+      const all = await chrome.storage.local.get(null);
+      return {
+        mode: 'chrome',
+        size: new Blob([JSON.stringify(all)]).size,
+        items: Object.keys(all).length
+      };
+    }
+
+    try {
+      return await this.proxy('estimateUsage', []);
+    } catch (e) {
+      console.warn('[StorageBridge] Proxy estimateUsage failed, falling back to chrome.storage:', e?.message || e);
+      const all = await chrome.storage.local.get(null);
+      return {
+        mode: 'chrome',
+        size: new Blob([JSON.stringify(all)]).size,
+        items: Object.keys(all).length
+      };
+    }
+  }
+}
+
+class SessionState {
+  static _cache = new Map();
+  static _initialized = false;
+
+  static async init() {
+    if (this._initialized) return;
+
+    try {
+      if (
+        typeof chrome !== 'undefined' &&
+        chrome.storage?.session &&
+        typeof chrome.storage.session.setAccessLevel === 'function'
+      ) {
+        await chrome.storage.session.setAccessLevel({
+          accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS'
+        });
+      }
+    } catch (e) {
+      console.warn('[SessionState] Init failed, using memory fallback:', e?.message || e);
+    }
+
+    this._initialized = true;
+  }
+
+  static async get(key) {
+    await this.init();
+
+    if (this._cache.has(key)) {
+      return this._cache.get(key);
+    }
+
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.session) {
+        const result = await chrome.storage.session.get(key);
+        const value = result[key] ?? null;
+        this._cache.set(key, value);
+        return value;
+      }
+    } catch (e) {
+      console.warn(`[SessionState] Get failed for ${key}:`, e?.message || e);
+    }
+
+    return this._cache.get(key) ?? null;
+  }
+
+  static async set(key, value) {
+    await this.init();
+    this._cache.set(key, value);
+
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.session) {
+        await chrome.storage.session.set({ [key]: value });
+      }
+    } catch (e) {
+      console.warn(`[SessionState] Set failed for ${key}:`, e?.message || e);
+    }
+  }
+
+  static async update(key, updater) {
+    const current = await this.get(key);
+    const updated = updater(current);
+    await this.set(key, updated);
+    return updated;
+  }
+
+  static async remove(key) {
+    await this.init();
+    this._cache.delete(key);
+
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.session) {
+        await chrome.storage.session.remove(key);
+      }
+    } catch (e) {
+      console.warn(`[SessionState] Remove failed for ${key}:`, e?.message || e);
+    }
+  }
+
+  static clearCache() {
+    this._cache.clear();
+  }
+}
+
 class Logger {
   static levels = {
     ERROR: 0,
@@ -16,14 +234,35 @@ class Logger {
     DEBUG: 3
   };
 
-  // Batching for log persistence (reduces storage writes)
   static pendingLogs = [];
-  static flushTimeout = null;
+  static _flushPromise = null;
+  static _flushResolver = null;
+  static _flushScheduled = false;
+  static _isFlushing = false;
+  static _alarmListenerRegistered = false;
+  static _flushAlarmName = '__logger_flush__';
 
   static currentLevel = Logger.levels.INFO;
 
+  static initialize() {
+    if (this._alarmListenerRegistered) return;
+
+    if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
+      chrome.alarms.onAlarm.addListener(alarm => {
+        if (alarm.name === this._flushAlarmName) {
+          this._runScheduledFlush().catch(error => {
+            console.error('[Logger] Alarm flush failed:', error?.message || error);
+          });
+        }
+      });
+      this._alarmListenerRegistered = true;
+    }
+  }
+
   static async log(level, component, message, data = null) {
     if (!this.isValidContext()) return;
+
+    this.initialize();
 
     const levelValue = this.levels[level];
     if (levelValue === undefined || levelValue > this.currentLevel) return;
@@ -42,7 +281,7 @@ class Logger {
     try {
       await this.persistLog(entry);
     } catch (error) {
-      console.error('Logger persistence failed:', error);
+      console.error('[Logger] Failed to queue log:', error?.message || error);
     }
   }
 
@@ -66,35 +305,114 @@ class Logger {
   }
 
   static async persistLog(entry) {
-    // Queue the log entry instead of writing immediately
     this.pendingLogs.push(entry);
+    this.scheduleFlush();
+  }
 
-    // Schedule a flush if not already scheduled
-    if (!this.flushTimeout) {
-      this.flushTimeout = setTimeout(() => this.flushLogs(), 1000);
+  static scheduleFlush() {
+    this.initialize();
+
+    if (this._flushScheduled || this._isFlushing) {
+      return;
+    }
+
+    this._flushScheduled = true;
+
+    if (!this._flushPromise) {
+      this._flushPromise = new Promise(resolve => {
+        this._flushResolver = resolve;
+      });
+    }
+
+    if (typeof chrome !== 'undefined' && chrome.alarms) {
+      chrome.alarms.create(this._flushAlarmName, { delayInMinutes: 0.02 });
+      return;
+    }
+
+    setTimeout(() => {
+      this._runScheduledFlush().catch(error => {
+        console.error('[Logger] Scheduled flush failed:', error?.message || error);
+      });
+    }, 1000);
+  }
+
+  static async _runScheduledFlush() {
+    if (!this._flushScheduled && !this._isFlushing) return;
+    if (this._isFlushing) {
+      return this._flushPromise || Promise.resolve();
+    }
+
+    this._flushScheduled = false;
+    await this._flushNow();
+  }
+
+  static _resolveFlushPromise() {
+    const resolve = this._flushResolver;
+    this._flushResolver = null;
+    this._flushPromise = null;
+    resolve?.();
+  }
+
+  static async _flushNow() {
+    if (this._isFlushing) {
+      return this._flushPromise || Promise.resolve();
+    }
+
+    if (!this._flushPromise) {
+      this._flushPromise = new Promise(resolve => {
+        this._flushResolver = resolve;
+      });
+    }
+
+    this._isFlushing = true;
+
+    try {
+      await this._doFlush();
+    } finally {
+      this._isFlushing = false;
+      this._resolveFlushPromise();
+
+      if (this.pendingLogs.length > 0) {
+        this.scheduleFlush();
+      }
     }
   }
 
-  static async flushLogs() {
-    this.flushTimeout = null;
+  static async _doFlush() {
     if (this.pendingLogs.length === 0) return;
 
+    const batch = this.pendingLogs.splice(0, this.pendingLogs.length);
+
     try {
-      const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.LOGS]);
+      const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.LOGS]);
       const logs = storage[CONFIG.STORAGE.KEYS.LOGS] || [];
 
-      logs.push(...this.pendingLogs);
-      this.pendingLogs = [];
+      logs.push(...batch);
 
-      // Trim to max if needed
       if (logs.length > CONFIG.STORAGE.MAX_LOGS) {
         logs.splice(0, logs.length - CONFIG.STORAGE.MAX_LOGS);
       }
 
-      await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.LOGS]: logs });
-    } catch (error) {
-      console.error('Logger flush failed:', error);
+      await StorageBridge.set({ [CONFIG.STORAGE.KEYS.LOGS]: logs });
+    } catch (e) {
+      this.pendingLogs.unshift(...batch);
+      console.error('[Logger] Flush failed:', e?.message || e);
     }
+  }
+
+  static async flushLogs() {
+    this.initialize();
+
+    if (this._flushScheduled && typeof chrome !== 'undefined' && chrome.alarms) {
+      try {
+        await chrome.alarms.clear(this._flushAlarmName);
+      } catch (e) {
+        console.warn('[Logger] Failed to clear pending flush alarm:', e?.message || e);
+      }
+    }
+
+    this._flushScheduled = false;
+    await this._flushNow();
   }
 
   static sanitizeData(data) {
@@ -111,7 +429,8 @@ class Logger {
 
       const str = typeof data === 'string' ? data : JSON.stringify(data);
       return str.length > 500 ? str.substring(0, 497) + '...' : str;
-    } catch {
+    } catch (e) {
+      console.warn('[Logger] Failed to sanitize log data:', e?.message || e);
       return '[Non-serializable]';
     }
   }
@@ -151,9 +470,10 @@ class Logger {
       if (this.pendingLogs.length > 0) {
         await this.flushLogs();
       }
-      const result = await chrome.storage.local.get(CONFIG.STORAGE.KEYS.LOGS);
+      const result = await StorageBridge.get(CONFIG.STORAGE.KEYS.LOGS);
       return result[CONFIG.STORAGE.KEYS.LOGS] || [];
     } catch (e) {
+      console.warn('[Logger] Failed to read logs:', e?.message || e);
       return [];
     }
   }
@@ -161,7 +481,7 @@ class Logger {
   static async clearLogs() {
     if (!this.isValidContext()) return;
 
-    await chrome.storage.local.set({
+    await StorageBridge.set({
       [CONFIG.STORAGE.KEYS.LOGS]: []
     });
 
@@ -175,6 +495,8 @@ class Logger {
     }
   }
 }
+
+Logger.initialize();
 
 class Validators {
   static magnet(link) {
@@ -235,7 +557,8 @@ class Validators {
 
       return { valid: true, parsed };
 
-    } catch {
+    } catch (e) {
+      console.warn('[Validators] URL validation failed:', e?.message || e);
       return { valid: false, error: 'Invalid URL format' };
     }
   }
@@ -270,7 +593,8 @@ class Validators {
         .split(':')[0]
         .split('?')[0]
         .split('#')[0];
-    } catch {
+    } catch (e) {
+      console.warn('[Validators] Domain normalization failed:', e?.message || e);
       return null;
     }
   }
@@ -418,7 +742,7 @@ class Utils {
     if (!chrome.runtime?.id) return false;
     
     try {
-      await chrome.storage.local.set({
+      await StorageBridge.set({
         _processingState: {
           ...state,
           timestamp: Date.now()
@@ -438,7 +762,7 @@ class Utils {
     if (!chrome.runtime?.id) return null;
     
     try {
-      const { _processingState } = await chrome.storage.local.get('_processingState');
+      const { _processingState } = await StorageBridge.get('_processingState');
       return _processingState;
     } catch (error) {
       Logger.error('Utils', 'Failed to get processing state', error);
@@ -453,7 +777,7 @@ class Utils {
     if (!chrome.runtime?.id) return;
     
     try {
-      await chrome.storage.local.remove('_processingState');
+      await StorageBridge.remove('_processingState');
     } catch (error) {
       Logger.error('Utils', 'Failed to clear processing state', error);
     }
@@ -529,7 +853,8 @@ class Utils {
         .join('&');
 
       return `${protocol}//${hostname}${port}${pathname}${query ? `?${query}` : ''}`;
-    } catch {
+    } catch (e) {
+      console.warn('[Utils] URL canonicalization failed:', e?.message || e);
       return null;
     }
   }
@@ -621,14 +946,14 @@ class Utils {
   }
 
   static async getRetentionMs() {
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.SETTINGS]);
+    const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.SETTINGS]);
     const settings = storage[CONFIG.STORAGE.KEYS.SETTINGS] || {};
     const retentionDays = settings.retentionDays || CONFIG.STORAGE.RETENTION_DAYS;
     return retentionDays * 24 * 60 * 60 * 1000;
   }
 
   static async getIdentityRegistry() {
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.IDENTITY_REGISTRY]);
+    const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.IDENTITY_REGISTRY]);
     const existing = storage[CONFIG.STORAGE.KEYS.IDENTITY_REGISTRY];
     if (existing && existing.identities && typeof existing.identities === 'object') {
       return existing;
@@ -650,7 +975,7 @@ class Utils {
   }
 
   static async getUrlLinks() {
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.URL_LINKS]);
+    const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.URL_LINKS]);
     return storage[CONFIG.STORAGE.KEYS.URL_LINKS] || {};
   }
 
@@ -787,20 +1112,11 @@ class Utils {
       ...event
     };
 
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.FORENSIC_EVENTS]);
-    const events = storage[CONFIG.STORAGE.KEYS.FORENSIC_EVENTS] || [];
-    events.push(payload);
-    if (events.length > CONFIG.STORAGE.MAX_FORENSIC_EVENTS) {
-      events.splice(0, events.length - CONFIG.STORAGE.MAX_FORENSIC_EVENTS);
-    }
-    await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.FORENSIC_EVENTS]: events });
-  }
-
-  static async getForensicEvents(limit = 50) {
-    const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.FORENSIC_EVENTS]);
-    const events = storage[CONFIG.STORAGE.KEYS.FORENSIC_EVENTS] || [];
-    if (limit <= 0) return events;
-    return events.slice(-limit);
+    await Logger.info(
+      'Pipeline',
+      `${payload.stage || 'stage'}:${payload.decision || 'event'}`,
+      payload
+    );
   }
 
   /**
@@ -837,7 +1153,7 @@ class Utils {
     if (!validation.valid) return false;
 
     try {
-      const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.DOMAINS]);
+      const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.DOMAINS]);
       const domains = storage[CONFIG.STORAGE.KEYS.DOMAINS] || [];
 
       return domains.some(domain => {
@@ -856,7 +1172,7 @@ class Utils {
     if (!chrome.runtime?.id) return [];
 
     try {
-      const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.DOMAINS]);
+      const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.DOMAINS]);
       return storage[CONFIG.STORAGE.KEYS.DOMAINS] || [];
 
     } catch (error) {
@@ -880,7 +1196,7 @@ class Utils {
 
       const uniqueDomains = [...new Set(validDomains)];
 
-      await chrome.storage.local.set({
+      await StorageBridge.set({
         [CONFIG.STORAGE.KEYS.DOMAINS]: uniqueDomains
       });
 
@@ -916,7 +1232,7 @@ class Utils {
     }
 
     try {
-      const storage = await chrome.storage.local.get([
+      const storage = await StorageBridge.get([
         CONFIG.STORAGE.KEYS.TRANSFERS,
         CONFIG.STORAGE.KEYS.SETTINGS
       ]);
@@ -936,7 +1252,7 @@ class Utils {
           isDuplicate = true;
         } else {
           delete transfers[normalizedHash];
-          await chrome.storage.local.set({
+          await StorageBridge.set({
             [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers
           });
         }
@@ -984,11 +1300,14 @@ class Utils {
     }
 
     try {
-      const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.TRANSFERS]);
+      const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.TRANSFERS]);
       const transfers = storage[CONFIG.STORAGE.KEYS.TRANSFERS] || {};
+      const updatedAt = Date.now();
 
       transfers[normalizedHash] = {
-        timestamp: Date.now(),
+        hash: normalizedHash,
+        timestamp: updatedAt,
+        updatedAt,
         source
       };
 
@@ -1009,13 +1328,13 @@ class Utils {
         const toKeep = sorted.slice(-CONFIG.STORAGE.MAX_TRANSFERS);
         const newTransfers = Object.fromEntries(toKeep);
 
-        await chrome.storage.local.set({
+        await StorageBridge.set({
           [CONFIG.STORAGE.KEYS.TRANSFERS]: newTransfers
         });
 
         Logger.info('Utils', `Trimmed transfers to ${CONFIG.STORAGE.MAX_TRANSFERS}`);
       } else {
-        await chrome.storage.local.set({
+        await StorageBridge.set({
           [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers
         });
       }
@@ -1043,9 +1362,10 @@ class Utils {
     this.lastStorageCheck = now;
 
     try {
-      const storage = await chrome.storage.local.get(null);
-      const size = new Blob([JSON.stringify(storage)]).size;
-      const maxSize = 5242880; // 5MB limit for chrome.storage.local
+      const estimate = await StorageBridge.estimateUsage();
+      const size = estimate.size || 0;
+      const mode = estimate.mode || 'chrome';
+      const maxSize = mode === 'indexeddb' ? 52428800 : 5242880; // 50MB IDB estimate, 5MB chrome fallback.
       const usagePercent = (size / maxSize) * 100;
 
       if (usagePercent > 90) {
@@ -1054,7 +1374,7 @@ class Utils {
         Logger.warn('Utils', `Storage usage high: ${usagePercent.toFixed(1)}% (${(size / 1024).toFixed(2)} KB)`);
       }
 
-      return { size, maxSize, usagePercent };
+      return { size, maxSize, usagePercent, mode, items: estimate.items || 0 };
 
     } catch (error) {
       Logger.error('Utils', 'Failed to check storage usage', error);
@@ -1097,17 +1417,16 @@ class Utils {
    */
   static async aggressiveCleanup() {
     try {
-      const data = await chrome.storage.local.get([
+      const data = await StorageBridge.get([
         CONFIG.STORAGE.KEYS.HISTORY,
         CONFIG.STORAGE.KEYS.TRANSFERS,
-        CONFIG.STORAGE.KEYS.LOGS,
-        CONFIG.STORAGE.KEYS.FORENSIC_EVENTS
+        CONFIG.STORAGE.KEYS.LOGS
       ]);
 
       // Reduce history to 50 items
       if (data[CONFIG.STORAGE.KEYS.HISTORY]?.length > 50) {
         const trimmed = data[CONFIG.STORAGE.KEYS.HISTORY].slice(0, 50);
-        await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.HISTORY]: trimmed });
+        await StorageBridge.set({ [CONFIG.STORAGE.KEYS.HISTORY]: trimmed });
         Logger.info('Utils', 'Aggressive cleanup: trimmed history to 50 items');
       }
 
@@ -1117,22 +1436,15 @@ class Utils {
       if (entries.length > 500) {
         const sorted = entries.sort((a, b) => b[1].timestamp - a[1].timestamp);
         const trimmed = Object.fromEntries(sorted.slice(0, 500));
-        await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.TRANSFERS]: trimmed });
+        await StorageBridge.set({ [CONFIG.STORAGE.KEYS.TRANSFERS]: trimmed });
         Logger.info('Utils', 'Aggressive cleanup: trimmed transfers to 500 items');
       }
 
       // Trim logs to 250
       if (data[CONFIG.STORAGE.KEYS.LOGS]?.length > 250) {
         const trimmed = data[CONFIG.STORAGE.KEYS.LOGS].slice(-250);
-        await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.LOGS]: trimmed });
+        await StorageBridge.set({ [CONFIG.STORAGE.KEYS.LOGS]: trimmed });
         Logger.info('Utils', 'Aggressive cleanup: trimmed logs to 250 items');
-      }
-
-      // Trim forensic events to 100
-      if (data[CONFIG.STORAGE.KEYS.FORENSIC_EVENTS]?.length > 100) {
-        const trimmed = data[CONFIG.STORAGE.KEYS.FORENSIC_EVENTS].slice(-100);
-        await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.FORENSIC_EVENTS]: trimmed });
-        Logger.info('Utils', 'Aggressive cleanup: trimmed forensic events to 100 items');
       }
 
       await this.cleanExpiredIdentityRegistry();
@@ -1147,10 +1459,10 @@ class Utils {
    */
   static async trimOldLogs() {
     try {
-      const data = await chrome.storage.local.get(CONFIG.STORAGE.KEYS.LOGS);
+      const data = await StorageBridge.get(CONFIG.STORAGE.KEYS.LOGS);
       const logs = data[CONFIG.STORAGE.KEYS.LOGS] || [];
       if (logs.length > 250) {
-        await chrome.storage.local.set({
+        await StorageBridge.set({
           [CONFIG.STORAGE.KEYS.LOGS]: logs.slice(-250)
         });
         Logger.info('Utils', 'Trimmed logs to 250 entries');
@@ -1166,7 +1478,7 @@ class Utils {
   static async safeWrite(key, value, retries = 2) {
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
-        await chrome.storage.local.set({ [key]: value });
+        await StorageBridge.set({ [key]: value });
         return true;
       } catch (error) {
         const isQuotaError = error.message?.includes('QUOTA_BYTES') || 
@@ -1192,7 +1504,7 @@ class Utils {
     if (!chrome.runtime?.id) return 0;
 
     try {
-      const storage = await chrome.storage.local.get([
+      const storage = await StorageBridge.get([
         CONFIG.STORAGE.KEYS.TRANSFERS,
         CONFIG.STORAGE.KEYS.SETTINGS
       ]);
@@ -1222,7 +1534,7 @@ class Utils {
           this.duplicateCache.delete(hash);
         });
 
-        await chrome.storage.local.set({
+        await StorageBridge.set({
           [CONFIG.STORAGE.KEYS.TRANSFERS]: transfers
         });
 
@@ -1243,7 +1555,7 @@ class Utils {
     if (!chrome.runtime?.id) return null;
 
     try {
-      const storage = await chrome.storage.local.get([CONFIG.STORAGE.KEYS.TRANSFERS]);
+      const storage = await StorageBridge.get([CONFIG.STORAGE.KEYS.TRANSFERS]);
       const transfers = storage[CONFIG.STORAGE.KEYS.TRANSFERS] || {};
 
       const stats = {
@@ -1253,7 +1565,7 @@ class Utils {
         sources: {}
       };
 
-      for (const [hash, data] of Object.entries(transfers)) {
+      for (const data of Object.values(transfers)) {
         if (!stats.oldest || data.timestamp < stats.oldest) {
           stats.oldest = data.timestamp;
         }
@@ -1427,11 +1739,23 @@ class Utils {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { ExtensionError, Logger, Validators, Utils, CircuitBreaker, RequestDeduplicator, requestDeduplicator };
+  module.exports = {
+    ExtensionError,
+    StorageBridge,
+    SessionState,
+    Logger,
+    Validators,
+    Utils,
+    CircuitBreaker,
+    RequestDeduplicator,
+    requestDeduplicator
+  };
 }
 
 if (typeof window !== 'undefined') {
   window.ExtensionError = ExtensionError;
+  window.StorageBridge = StorageBridge;
+  window['SessionState'] = SessionState;
   window.Logger = Logger;
   window.Validators = Validators;
   window.Utils = Utils;
@@ -1440,9 +1764,16 @@ if (typeof window !== 'undefined') {
   window.requestDeduplicator = requestDeduplicator;
 }
 
+if (typeof self !== 'undefined') {
+  self.StorageBridge = StorageBridge;
+  self['SessionState'] = SessionState;
+}
+
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onSuspend) {
   chrome.runtime.onSuspend.addListener(() => {
-    Logger.flushLogs();
+    Logger._doFlush().catch(error => {
+      console.warn('[Logger] Suspend flush failed:', error?.message || error);
+    });
   });
 }
 
@@ -1451,9 +1782,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onSuspend)
  * Maintains an in-memory index of all submitted hashes
  */
 class HashIndex {
-  static hashToTransfers = null; // Map: identity/hash -> transfer data
+  static hashToTransfers = new Map(); // Map: identity/hash -> transfer data
   static lastBuildTime = 0;
   static buildInterval = 30000; // Rebuild every 30 seconds
+  static _lastRebuildTs = 0;
+  static _lastHistoryLength = 0;
+  static _lastRegistryUpdatedAt = 0;
+  static _transferKeys = new Set();
   
   /**
    * Get or build the hash index
@@ -1463,7 +1798,7 @@ class HashIndex {
     const now = Date.now();
     
     // Build or rebuild index if stale
-    if (this.hashToTransfers === null || now - this.lastBuildTime > this.buildInterval) {
+    if (this.lastBuildTime === 0 || now - this.lastBuildTime > this.buildInterval) {
       await this.rebuildIndex();
     }
     
@@ -1474,9 +1809,9 @@ class HashIndex {
    * Rebuild the hash index from storage
    * This is O(n) but only runs periodically
    */
-  static async rebuildIndex() {
+  static async rebuildIndex(force = false) {
     try {
-      const storage = await chrome.storage.local.get([
+      const storage = await StorageBridge.get([
         CONFIG.STORAGE.KEYS.TRANSFERS,
         CONFIG.STORAGE.KEYS.HISTORY,
         CONFIG.STORAGE.KEYS.IDENTITY_REGISTRY
@@ -1485,9 +1820,70 @@ class HashIndex {
       const transfers = storage[CONFIG.STORAGE.KEYS.TRANSFERS] || {};
       const history = storage[CONFIG.STORAGE.KEYS.HISTORY] || [];
       const registry = storage[CONFIG.STORAGE.KEYS.IDENTITY_REGISTRY] || { identities: {} };
+      const registryUpdatedAt = registry.updatedAt || 0;
+      const historyChanged = history.length !== this._lastHistoryLength;
+      const registryChanged = registryUpdatedAt !== this._lastRegistryUpdatedAt;
+
+      if (!force && this._lastRebuildTs > 0 && !historyChanged && !registryChanged) {
+        const nextTransferKeys = new Set();
+        let transferDeleted = false;
+
+        for (const [id, transfer] of Object.entries(transfers)) {
+          const hashKey = transfer?.hash || id;
+          if (!hashKey) continue;
+          nextTransferKeys.add(hashKey);
+        }
+
+        for (const hashKey of this._transferKeys) {
+          if (!nextTransferKeys.has(hashKey)) {
+            transferDeleted = true;
+            break;
+          }
+        }
+
+        if (!transferDeleted) {
+          let changed = false;
+
+          for (const [id, transfer] of Object.entries(transfers)) {
+            const hashKey = transfer?.hash || id;
+            if (!hashKey) continue;
+
+            const updatedAt = transfer?.updatedAt || transfer?.timestamp || 0;
+            if (updatedAt > this._lastRebuildTs || !this.hashToTransfers.has(hashKey)) {
+              this.hashToTransfers.set(hashKey, {
+                ...transfer,
+                hash: hashKey
+              });
+              changed = true;
+            }
+          }
+
+          this._transferKeys = nextTransferKeys;
+          this._lastHistoryLength = history.length;
+          this._lastRegistryUpdatedAt = registryUpdatedAt;
+          this._lastRebuildTs = Date.now();
+          this.lastBuildTime = this._lastRebuildTs;
+
+          if (changed) {
+            Logger.debug('HashIndex', `Index delta-updated with ${this.hashToTransfers.size} entries`);
+          }
+          return;
+        }
+      }
       
-      // Build hash map from transfers
-      this.hashToTransfers = new Map(Object.entries(transfers));
+      this.hashToTransfers.clear();
+      this._transferKeys = new Set();
+
+      for (const [id, transfer] of Object.entries(transfers)) {
+        const hashKey = transfer?.hash || id;
+        if (!hashKey) continue;
+
+        this.hashToTransfers.set(hashKey, {
+          ...transfer,
+          hash: hashKey
+        });
+        this._transferKeys.add(hashKey);
+      }
 
       // Index identity registry keys
       for (const [identityKey, value] of Object.entries(registry.identities || {})) {
@@ -1519,12 +1915,17 @@ class HashIndex {
         }
       }
       
-      this.lastBuildTime = Date.now();
+      this._lastHistoryLength = history.length;
+      this._lastRegistryUpdatedAt = registryUpdatedAt;
+      this._lastRebuildTs = Date.now();
+      this.lastBuildTime = this._lastRebuildTs;
       Logger.debug('HashIndex', `Index rebuilt with ${this.hashToTransfers.size} entries`);
       
     } catch (error) {
       Logger.error('HashIndex', 'Failed to rebuild index', error);
       this.hashToTransfers = new Map();
+      this._transferKeys = new Set();
+      this._lastRebuildTs = 0;
     }
   }
   
@@ -1543,12 +1944,16 @@ class HashIndex {
    * Add a hash to the index - O(1)
    */
   static add(hash, data = {}) {
-    if (this.hashToTransfers) {
-      this.hashToTransfers.set(hash, {
-        timestamp: Date.now(),
-        ...data
-      });
-    }
+    const updatedAt = Date.now();
+    this.hashToTransfers.set(hash, {
+      hash,
+      timestamp: updatedAt,
+      updatedAt,
+      ...data
+    });
+    this._transferKeys.add(hash);
+    this._lastRebuildTs = updatedAt;
+    this.lastBuildTime = updatedAt;
   }
   
   /**

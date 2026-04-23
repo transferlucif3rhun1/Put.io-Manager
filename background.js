@@ -1,23 +1,224 @@
-importScripts('config.js', 'constants.js', 'shared.js', 'state.js', 'smart_handler.js');
+importScripts('config.js', 'constants.js', 'idb_store.js', 'shared.js', 'state.js', 'smart_handler.js');
 
 // --- Global Services Container ---
 const Services = {
+  storageRouter: null,
+  storageMode: 'chrome',
   api: null,
   notifications: null,
   fetcher: null,
   monitor: null,
   state: null,
   smartHandler: null,
-  initialized: false // Track initialization state
+  initialized: false,
+  stateRecovered: false,
+  trackedStateWired: false,
+
+  async _getSessionState(key) {
+    if (typeof SessionState !== 'undefined' && SessionState && typeof SessionState.get === 'function') {
+      return SessionState.get(key);
+    }
+
+    if (chrome?.storage?.session?.get) {
+      const result = await chrome.storage.session.get(key);
+      return result?.[key];
+    }
+
+    return undefined;
+  },
+
+  async _setSessionState(key, value) {
+    if (typeof SessionState !== 'undefined' && SessionState && typeof SessionState.set === 'function') {
+      return SessionState.set(key, value);
+    }
+
+    if (chrome?.storage?.session?.set) {
+      return chrome.storage.session.set({ [key]: value });
+    }
+
+    return undefined;
+  },
+
+  async _collectTrackedValues(targetSet, fallbackKey) {
+    if (targetSet && typeof targetSet._ensureLoaded === 'function') {
+      await targetSet._ensureLoaded();
+    }
+
+    if (targetSet?._cache instanceof Set) {
+      return Array.from(targetSet._cache);
+    }
+
+    if (targetSet instanceof Set) {
+      return Array.from(targetSet);
+    }
+
+    const fallback = await this._getSessionState(fallbackKey);
+    return Array.isArray(fallback) ? fallback : [];
+  },
+
+  async _restoreTrackedSet(targetSet, values, primaryStorageKey) {
+    if (!targetSet) return;
+
+    const restoreValues = Array.isArray(values) ? values : [];
+
+    if (typeof targetSet._ensureLoaded === 'function') {
+      await targetSet._ensureLoaded();
+    }
+
+    if (targetSet?._cache instanceof Set) {
+      targetSet._cache = new Set(restoreValues);
+      if (typeof targetSet._persist === 'function') {
+        await targetSet._persist();
+      } else if (primaryStorageKey) {
+        await this._setSessionState(primaryStorageKey, restoreValues);
+      }
+      return;
+    }
+
+    if (!(targetSet instanceof Set)) {
+      if (primaryStorageKey) {
+        await this._setSessionState(primaryStorageKey, restoreValues);
+      }
+      return;
+    }
+
+    targetSet.clear();
+
+    for (const value of restoreValues) {
+      targetSet.add(value);
+    }
+  },
+
+  _wireTrackedState() {
+    if (!this.smartHandler || this.trackedStateWired) return;
+    this.trackedStateWired = true;
+  },
+
+  async _snapshotRuntimeState() {
+    try {
+      const snapshotTasks = [];
+
+      if (this.smartHandler) {
+        const [processing, inFlight] = await Promise.all([
+          this._collectTrackedValues(this.smartHandler.processingInputs, 'smartHandler_processingInputs'),
+          this._collectTrackedValues(this.smartHandler.inFlightIdentities, 'smartHandler_inFlightIdentities')
+        ]);
+
+        snapshotTasks.push(this._setSessionState('processingInputs', processing));
+        snapshotTasks.push(this._setSessionState('inFlightIdentities', inFlight));
+      }
+
+      if (this.api?.circuitBreaker?.getState) {
+        snapshotTasks.push(this._setSessionState('circuitBreakerState', this.api.circuitBreaker.getState()));
+      }
+
+      await Promise.allSettled(snapshotTasks);
+    } catch (error) {
+      Logger.warn('[SW]', 'Failed to snapshot runtime state', error.message);
+    }
+  },
+
+  async _recoverState() {
+    if (this.stateRecovered) return;
+
+    try {
+      const [processing, persistedProcessing, inFlight, persistedInFlight, breakerState] = await Promise.all([
+        this._getSessionState('processingInputs'),
+        this._getSessionState('smartHandler_processingInputs'),
+        this._getSessionState('inFlightIdentities'),
+        this._getSessionState('smartHandler_inFlightIdentities'),
+        this._getSessionState('circuitBreakerState')
+      ]);
+
+      const processingValues = Array.isArray(processing)
+        ? processing
+        : (Array.isArray(persistedProcessing) ? persistedProcessing : []);
+      const inFlightValues = Array.isArray(inFlight)
+        ? inFlight
+        : (Array.isArray(persistedInFlight) ? persistedInFlight : []);
+
+      if (this.smartHandler) {
+        await this._restoreTrackedSet(this.smartHandler.processingInputs, processingValues, 'smartHandler_processingInputs');
+        await this._restoreTrackedSet(this.smartHandler.inFlightIdentities, inFlightValues, 'smartHandler_inFlightIdentities');
+      }
+
+      if (breakerState && this.api?.circuitBreaker) {
+        this.api.circuitBreaker.state = breakerState.state || 'CLOSED';
+        this.api.circuitBreaker.failures = breakerState.failures || 0;
+        this.api.circuitBreaker.lastFailure = breakerState.lastFailure || 0;
+        this.api.circuitBreaker.successCount = 0;
+      }
+
+      if ((processingValues.length || 0) || (inFlightValues.length || 0)) {
+        Logger.info('[SW]', `Recovered state: ${processingValues.length || 0} processing, ${inFlightValues.length || 0} in-flight`);
+      }
+    } catch (e) {
+      console.warn('[SW] State recovery failed:', e.message);
+    } finally {
+      this.stateRecovered = true;
+    }
+  }
 };
 
 // --- Service Classes ---
+
+class PersistentCircuitBreaker extends CircuitBreaker {
+  async _persistState() {
+    await Services._setSessionState('circuitBreakerState', {
+      state: this.state,
+      failures: this.failures,
+      lastFailure: this.lastFailure
+    });
+  }
+
+  _persistStateSafely() {
+    this._persistState().catch((error) => {
+      Logger.warn('CircuitBreaker', 'Failed to persist state', error.message);
+    });
+  }
+
+  async execute(fn) {
+    if (this.state === 'OPEN') {
+      if (Date.now() - this.lastFailure > this.resetTimeout) {
+        this.state = 'HALF_OPEN';
+        Logger.info('CircuitBreaker', 'Entering HALF_OPEN state');
+        this._persistStateSafely();
+      } else {
+        throw new ExtensionError('Service temporarily unavailable', 'CIRCUIT_OPEN');
+      }
+    }
+
+    try {
+      const result = await fn();
+      this.onSuccess();
+      return result;
+    } catch (error) {
+      this.onFailure();
+      throw error;
+    }
+  }
+
+  onSuccess() {
+    super.onSuccess();
+    this._persistStateSafely();
+  }
+
+  onFailure() {
+    super.onFailure();
+    this._persistStateSafely();
+  }
+
+  reset() {
+    super.reset();
+    this._persistStateSafely();
+  }
+}
 
 class APIService {
   constructor() {
     this.activeRequests = new Set();
     this.requestQueue = [];
-    this.circuitBreaker = new CircuitBreaker({
+    this.circuitBreaker = new PersistentCircuitBreaker({
       failureThreshold: 5,
       resetTimeout: 60000
     });
@@ -69,6 +270,10 @@ class APIService {
         this.processQueue();
       }
     });
+  }
+
+  async _request(endpoint, options = {}) {
+    return this.request(endpoint, options);
   }
 
   buildUrl(endpoint, apiKey) {
@@ -143,6 +348,14 @@ class APIService {
       body: new URLSearchParams({ transfer_ids: String(transferId) }).toString()
     });
   }
+
+  async retryTransfer(transferId) {
+    return await this._request(CONFIG.API.ENDPOINTS.TRANSFERS_RETRY || '/transfers/retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: transferId })
+    });
+  }
   
   /**
    * Batch cancel multiple transfers
@@ -177,10 +390,12 @@ class TransferMonitor {
   async start() {
     const alarm = await chrome.alarms.get(CONFIG.ALARMS.TRANSFER_CHECK);
     if (!alarm) {
-      chrome.alarms.create(CONFIG.ALARMS.TRANSFERS_CHECK, {
+      chrome.alarms.create(CONFIG.ALARMS.TRANSFER_CHECK, {
         periodInMinutes: CONFIG.TIMERS.TRANSFER_CHECK_SLOW / 60000
       });
     }
+    // Run an immediate check so user sees results without waiting for alarm
+    this.check().catch(e => Logger.error('TransferMonitor', 'Initial check failed', e));
   }
 
   async stop() {
@@ -259,13 +474,13 @@ class TransferMonitor {
   async cancelSeeding(transfer) {
     try {
       await this.api.cancelTransfer(transfer.id);
-      const stats = Services.state.getSettings().autoCancelStats;
-      stats.cancelled++;
-      await Services.state.updateSettings({ autoCancelStats: stats });
+      // Increment in-memory stats; check() will persist at the end of the cycle
+      Services.state.getSettings().autoCancelStats.cancelled++;
       Logger.info('TransferMonitor', `Cancelled seeding: ${transfer.name}`);
       await Services.notifications.sendNotification(`Auto-cancelled seeding: ${transfer.name}`, 'success');
     } catch (error) {
       Logger.error('TransferMonitor', `Failed to cancel: ${transfer.name}`, error);
+      await Services.notifications.sendNotification(`Failed to cancel seeding: ${transfer.name}`, 'error');
     }
   }
 
@@ -286,45 +501,110 @@ class TransferMonitor {
 }
 
 class NotificationService {
+  static MAX_QUEUE_SIZE = 100;
+  static ALARM_PREFIX = 'notif_';
+
   constructor() {
     this.queue = [];
     this.activeNotifications = 0;
   }
 
+  enqueue(notification) {
+    if (this.queue.length >= NotificationService.MAX_QUEUE_SIZE) {
+      this.queue.shift();
+      Logger.warn('[Notifications]', 'Queue capped, dropped oldest notification');
+    }
+
+    this.queue.push(notification);
+  }
+
+  getAlarmName(notificationId) {
+    return `${NotificationService.ALARM_PREFIX}${notificationId}`;
+  }
+
+  isNotificationAlarm(alarmName) {
+    return typeof alarmName === 'string' && alarmName.startsWith(NotificationService.ALARM_PREFIX);
+  }
+
   async sendNotification(message, type = 'info', originTabId = null) {
-    if (this.activeNotifications >= CONFIG.LIMITS.MAX_NOTIFICATION_QUEUE) {
-      this.queue.push({ message, type, originTabId });
+    const notification = {
+      id: `putio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      message,
+      type,
+      originTabId
+    };
+
+    this.enqueue(notification);
+    await this.processQueue();
+  }
+
+  async processQueue() {
+    if (this.queue.length === 0 || this.activeNotifications >= CONFIG.LIMITS.MAX_NOTIFICATION_QUEUE) {
       return;
     }
 
+    const notification = this.queue.shift();
+    if (!notification) return;
+
+    await this._deliver(notification);
+  }
+
+  async _deliver(notification) {
     this.activeNotifications++;
-    const notificationId = `putio-${Date.now()}`;
+    let created = false;
+
     try {
-      await chrome.notifications.create(notificationId, {
+      await chrome.notifications.create(notification.id, {
         type: 'basic', iconUrl: 'icon.png', title: 'Put.io Manager',
-        message: message, priority: type === 'error' ? 2 : 1, silent: false
+        message: notification.message,
+        priority: notification.type === 'error' ? 2 : 1,
+        silent: false
       });
+      created = true;
     } catch (e) {
       Logger.error('NotificationService', 'Failed to create notification', e);
     }
 
-    setTimeout(() => {
-      this.activeNotifications--;
-      this.processQueue();
-    }, CONFIG.TIMERS.NOTIFICATION_DURATION);
-
-    if (originTabId) this.sendToTab(originTabId, message, type);
-    else {
+    if (notification.originTabId) {
+      await this.sendToTab(notification.originTabId, notification.message, notification.type);
+    } else {
       const tabs = await chrome.tabs.query({ active: true });
-      for (const tab of tabs) this.sendToTab(tab.id, message, type);
+      for (const tab of tabs) {
+        await this.sendToTab(tab.id, notification.message, notification.type);
+      }
+    }
+
+    if (!created) {
+      this.activeNotifications = Math.max(0, this.activeNotifications - 1);
+      await this.processQueue();
+      return;
+    }
+
+    try {
+      chrome.alarms.create(this.getAlarmName(notification.id), {
+        delayInMinutes: CONFIG.TIMERS.NOTIFICATION_DURATION / 60000
+      });
+    } catch (e) {
+      Logger.error('NotificationService', 'Failed to schedule notification expiry', e);
+      this.activeNotifications = Math.max(0, this.activeNotifications - 1);
+      await this.processQueue();
     }
   }
 
-  processQueue() {
-    if (this.queue.length > 0 && this.activeNotifications < CONFIG.LIMITS.MAX_NOTIFICATION_QUEUE) {
-      const item = this.queue.shift();
-      this.sendNotification(item.message, item.type, item.originTabId);
+  async handleAlarm(alarm) {
+    if (!this.isNotificationAlarm(alarm?.name)) return false;
+
+    const notificationId = alarm.name.slice(NotificationService.ALARM_PREFIX.length);
+    this.activeNotifications = Math.max(0, this.activeNotifications - 1);
+
+    try {
+      await chrome.notifications.clear(notificationId);
+    } catch (e) {
+      Logger.warn('NotificationService', `Could not clear notification ${notificationId}`, e.message);
     }
+
+    await this.processQueue();
+    return true;
   }
 
   async sendToTab(tabId, message, type) {
@@ -418,6 +698,82 @@ async function performPeriodicCleanup() {
   }
 }
 
+async function initializeStorageRouter() {
+  if (Services.storageRouter) return Services.storageRouter;
+
+  const router = new StorageRouter(CONFIG);
+  const initialized = await router.initialize();
+  Services.storageRouter = router;
+  Services.storageMode = router.mode;
+  self.__storageRouter = router;
+
+  if (!initialized) {
+    Logger.warn('Storage', 'IndexedDB unavailable, using chrome fallback', {
+      reason: router.initError?.message || 'unknown'
+    });
+  } else {
+    Logger.info('Storage', 'IndexedDB backend active');
+  }
+
+  return router;
+}
+
+async function getStorageInfoSnapshot() {
+  const estimate = await StorageBridge.estimateUsage();
+  const mode = Services.storageRouter?.mode || estimate.mode || Services.storageMode || 'chrome';
+  return {
+    mode,
+    size: estimate.size || 0,
+    items: estimate.items || 0,
+    fallback: mode === 'chrome',
+    fallbackReason: Services.storageRouter?.lastFallbackError || Services.storageRouter?.initError?.message || null
+  };
+}
+
+async function getSuccessfulIdentities() {
+  const registry = await Utils.getIdentityRegistry();
+  return Object.values(registry.identities || {})
+    .filter((entry) => entry?.status === 'success' || entry?.status === 'duplicate')
+    .map((entry) => entry.key)
+    .filter(Boolean);
+}
+
+async function getPopupStatePayload() {
+  const settings = Services.state.getSettings();
+  const domains = Services.state.getDomains();
+  const history = Services.state.getHistory();
+  const apiKey = Services.state.getApiKey();
+  const storageInfo = await getStorageInfoSnapshot();
+  const stats = {
+    ...settings.autoCancelStats,
+    historyTotal: history.length
+  };
+
+  return {
+    apiKeySet: !!apiKey,
+    settings,
+    domains,
+    history,
+    stats,
+    storageInfo
+  };
+}
+
+async function handleStorageProxyAction(request) {
+  if (!Services.storageRouter) {
+    throw new Error('Storage router not initialized');
+  }
+
+  const { method, args = [] } = request || {};
+  const allowedMethods = new Set(['get', 'set', 'remove', 'clear', 'getAll', 'estimateUsage']);
+  if (!allowedMethods.has(method)) {
+    throw new Error('Unsupported storage proxy method');
+  }
+
+  const result = await Services.storageRouter[method](...(args || []));
+  return { success: true, data: result };
+}
+
 // --- Initialization ---
 
 let initializationPromise = null;
@@ -435,6 +791,8 @@ async function initializeServices() {
 
   initializationPromise = (async () => {
     try {
+      await initializeStorageRouter();
+
       Services.state = new StateManager();
       await Services.state.initialize();
       
@@ -454,7 +812,10 @@ async function initializeServices() {
       Services.api = new APIService();
       Services.notifications = Services.notifications || new NotificationService();
       Services.smartHandler = new SmartLinkHandler(Services.api);
+      await Services._recoverState();
+      Services._wireTrackedState();
       Services.monitor = new TransferMonitor(Services.api, Services.notifications);
+      Services.storageMode = Services.storageRouter?.mode || 'chrome';
       Services.initialized = true;
 
       if (Services.state.getSettings().autoCancel) {
@@ -478,6 +839,11 @@ async function initializeServices() {
   return initializationPromise;
 }
 
+async function ensureServicesReady() {
+  await initializeServices();
+  await Services._recoverState();
+}
+
 // --- Health Check ---
 
 async function performHealthCheck() {
@@ -493,13 +859,15 @@ async function performHealthCheck() {
   };
   
   try {
+    const storageInfo = await getStorageInfoSnapshot();
     const usage = await Utils.checkStorageUsage();
     health.services.storage = {
+      ...storageInfo,
       usage: usage?.usagePercent || 0,
       healthy: !usage || usage.usagePercent < 90
     };
     
-    if (usage && usage.usagePercent >= 90) {
+    if (storageInfo.fallback || (usage && usage.usagePercent >= 90)) {
       health.status = 'degraded';
     }
   } catch (e) {
@@ -515,26 +883,41 @@ async function performHealthCheck() {
 }
 
 // 1. Installation
-chrome.runtime.onInstalled.addListener(async () => {
-  await initializeServices();
-  chrome.contextMenus.removeAll();
-  chrome.contextMenus.create({
-    id: 'sendToPutio', title: 'Send to Put.io',
-    contexts: ['link', 'selection', 'page'],
-    documentUrlPatterns: ['<all_urls>']
-  });
+chrome.runtime.onInstalled.addListener(async (details) => {
+  try {
+    await ensureServicesReady();
+    await chrome.contextMenus.removeAll();
+    chrome.contextMenus.create({
+      id: 'sendToPutio', title: 'Send to Put.io',
+      contexts: ['link', 'selection', 'page'],
+      documentUrlPatterns: ['<all_urls>']
+    });
+  } catch (e) {
+    console.error('[onInstalled] Error:', e);
+    Logger.error('[onInstalled]', e.message, { stack: e.stack, reason: details?.reason });
+  }
 });
 
 // 2. Startup
-chrome.runtime.onStartup.addListener(async () => await initializeServices());
+chrome.runtime.onStartup.addListener(async () => {
+  try {
+    await ensureServicesReady();
+  } catch (e) {
+    console.error('[onStartup] Error:', e);
+    Logger.error('[onStartup]', e.message, { stack: e.stack });
+  }
+});
 
 // 3. Messages
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   (async () => {
     try {
-      if (!Services.initialized) await initializeServices();
+      await ensureServicesReady();
+      const action = request.action || request.type;
 
-      switch (request.action) {
+      switch (action) {
+        case 'storageProxy':
+          return await handleStorageProxyAction(request);
         case 'sendToPutio':
           if (!request.magnetLink) throw new Error('No link provided');
           const operationId = request.operationId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -550,13 +933,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }
           });
           return result;
+        case 'getPopupState':
+          return {
+            success: true,
+            state: await getPopupStatePayload()
+          };
+        case 'saveApiKey':
+          await Services.state.setApiKey(request.apiKey || '');
+          return { success: true };
         case 'getStorageInfo':
-          const storage = await chrome.storage.local.get(null);
-          const size = new Blob([JSON.stringify(storage)]).size;
-          return { success: true, size, items: Object.keys(storage).length };
+          return {
+            success: true,
+            ...(await getStorageInfoSnapshot())
+          };
         case 'toggleAutoCancel':
           await Services.state.updateSettings({ autoCancel: request.enabled });
-          if (request.enabled) Services.monitor.start(); else Services.monitor.stop();
+          if (request.enabled) await Services.monitor.start(); else await Services.monitor.stop();
           return { success: true, enabled: request.enabled };
         case 'getAutoCancelStatus':
           const s = Services.state.getSettings();
@@ -569,11 +961,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         case 'getLogs':
           const logs = await Logger.getLogs();
           return { success: true, logs };
-        case 'getForensicEvents':
-          const events = await Utils.getForensicEvents(request.limit || 80);
-          return { success: true, events };
         case 'getHistory':
           return { success: true, history: Services.state.getHistory() };
+        case 'getSuccessfulIdentities':
+          return { success: true, identities: await getSuccessfulIdentities() };
         case 'updateSettings':
           await Services.state.updateSettings(request.settings);
           return { success: true, settings: Services.state.getSettings() };
@@ -581,24 +972,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const health = await performHealthCheck();
           return { success: true, health };
         case 'importData':
-          // Clear existing data
-          await chrome.storage.local.clear();
-          // Import new data
-          await chrome.storage.local.set(request.data);
+          await Services.storageRouter.clear();
+          await Services.storageRouter.set(request.data || {});
           // Re-initialize state
           await Services.state.initialize();
           return { success: true };
         case 'exportData':
-          const exportData = await chrome.storage.local.get(null);
+          const exportData = await Services.storageRouter.getAll();
           return { success: true, data: exportData };
         case 'runCleanup':
           await performPeriodicCleanup();
           return { success: true };
+        case 'retryTransfer':
+          return {
+            success: true,
+            data: await Services.api.retryTransfer(request.transferId)
+          };
         default:
           return { success: false, error: 'Unknown action' };
       }
     } catch (error) {
-      Logger.error('MessageHandler', 'Request failed', { action: request.action, error: error.message });
+      Logger.error('MessageHandler', 'Request failed', { action: request.action || request.type, error: error.message });
       return { success: false, error: error.message };
     }
   })().then(sendResponse);
@@ -607,21 +1001,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 // 4. Alarms
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === CONFIG.ALARMS.TRANSFER_CHECK) {
-    if (!Services.initialized) await initializeServices();
-    if (Services.state.getSettings().autoCancel) await Services.monitor.check();
-  }
-  
-  if (alarm.name === CLEANUP_ALARM) {
-    if (!Services.initialized) await initializeServices();
-    await performPeriodicCleanup();
+  try {
+    await ensureServicesReady();
+
+    if (await Services.notifications.handleAlarm(alarm)) {
+      return;
+    }
+
+    if (alarm.name === CONFIG.ALARMS.TRANSFER_CHECK) {
+      if (Services.state.getSettings().autoCancel) {
+        await Services.monitor.check();
+      }
+    }
+
+    if (alarm.name === CLEANUP_ALARM) {
+      await performPeriodicCleanup();
+    }
+  } catch (e) {
+    console.error('[onAlarm] Error:', e);
+    Logger.error('[onAlarm]', e.message, { stack: e.stack, alarmName: alarm?.name });
   }
 });
 
 // 5. Context Menu (Hybrid Scraping Implemented Here)
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info?.menuItemId !== 'sendToPutio') return;
-    if (!Services.initialized) await initializeServices();
+  try {
+    if (info?.menuItemId !== 'sendToPutio') return;
+
+    await ensureServicesReady();
 
     let target = info.linkUrl || info.selectionText || info.pageUrl;
 
@@ -698,7 +1105,23 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         await Services.notifications.sendNotification(error.message, 'error', tab?.id);
       }
     }
+  } catch (e) {
+    console.error('[contextMenus.onClicked] Error:', e);
+    Logger.error('[contextMenus.onClicked]', e.message, { stack: e.stack, menuItemId: info?.menuItemId });
+  }
+});
+
+chrome.runtime.onSuspend.addListener(() => {
+  Services._snapshotRuntimeState().catch(() => {});
+  Logger.flushLogs().catch(() => {});
+  Services._setSessionState('swLastSuspend', Date.now()).catch(() => {});
 });
 
 // Initialize on load
-initializeServices().catch(console.error);
+ensureServicesReady().catch((error) => {
+  console.error('[Background] Initial eager initialization failed:', error);
+  Logger.error('Background', 'Initial eager initialization failed', {
+    message: error.message,
+    stack: error.stack
+  });
+});

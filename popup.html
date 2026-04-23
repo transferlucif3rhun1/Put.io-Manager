@@ -417,14 +417,6 @@
       min-height: 14px;
     }
 
-    .forensic-line {
-      padding: 8px 0;
-      border-bottom: 1px solid #1f1f1f;
-      font-size: 11px;
-      color: #a3a3a3;
-      line-height: 1.4;
-    }
-
     /* Whitelist Chips */
     .chip {
       background: #262626;
@@ -657,9 +649,6 @@
           <label style="margin:0; font-size:14px; color:#fff;">System Logs</label>
           <button id="refreshLogs" class="btn btn-secondary" style="height:28px; font-size:11px;" type="button">Refresh</button>
         </div>
-        <div id="forensicContainer"
-          style="margin-bottom:12px; padding:12px; background:#0b0b0b; border:1px solid #1f1f1f; border-radius:10px; max-height:160px; overflow-y:auto;">
-        </div>
         <div id="logsContainer"
           style="flex:1; overflow-y:auto; padding:16px; background:#000; border-radius:12px; border:1px solid #222; font-family:'Menlo', monospace; font-size:11px; color:#888; max-height:400px;">
         </div>
@@ -716,6 +705,8 @@
             <input type="number" id="retentionInput" style="width:60px; text-align:center;" min="1" max="30">
           </div>
         </div>
+
+        <div id="settingsStatus" style="font-size:12px; min-height:16px; padding: 0 4px;" aria-live="polite" aria-atomic="true"></div>
       </div>
 
     </div>

@@ -177,7 +177,7 @@ class StateManager {
         migratedRegistry.schema = CONFIG.SCHEMA.VERSION;
         migratedRegistry.updatedAt = Date.now();
 
-        await chrome.storage.local.set({
+        await StorageBridge.set({
             [CONFIG.STORAGE.KEYS.IDENTITY_REGISTRY]: migratedRegistry,
             [CONFIG.STORAGE.KEYS.URL_LINKS]: migratedLinks,
             [CONFIG.SCHEMA.KEY]: CONFIG.SCHEMA.VERSION
@@ -190,7 +190,7 @@ class StateManager {
     }
 
     async initialize() {
-        let storage = await chrome.storage.local.get([
+        let storage = await StorageBridge.get([
             CONFIG.STORAGE.KEYS.API_KEY,
             CONFIG.STORAGE.KEYS.HISTORY,
             CONFIG.STORAGE.KEYS.SETTINGS,
@@ -204,7 +204,7 @@ class StateManager {
         const schemaVersion = storage[CONFIG.SCHEMA.KEY] || 1;
         if (schemaVersion < CONFIG.SCHEMA.VERSION) {
             await this._migrateToV2(storage);
-            storage = await chrome.storage.local.get([
+            storage = await StorageBridge.get([
                 CONFIG.STORAGE.KEYS.API_KEY,
                 CONFIG.STORAGE.KEYS.HISTORY,
                 CONFIG.STORAGE.KEYS.SETTINGS,
@@ -271,7 +271,7 @@ class StateManager {
         await this._acquireLock();
         try {
             this.state.apiKey = key;
-            await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.API_KEY]: key });
+            await StorageBridge.set({ [CONFIG.STORAGE.KEYS.API_KEY]: key });
             this.notifyListeners('apiKey');
         } finally {
             this._releaseLock();
@@ -313,7 +313,7 @@ class StateManager {
 
             this.historyDirty = false;
             try {
-                await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.HISTORY]: this.state.history });
+                await StorageBridge.set({ [CONFIG.STORAGE.KEYS.HISTORY]: this.state.history });
                 this._resolveHistoryPersistPromise();
             } catch (error) {
                 this._resolveHistoryPersistPromise(error);
@@ -329,7 +329,7 @@ class StateManager {
                 this.historyPersistTimer = null;
             }
             this.historyDirty = false;
-            await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.HISTORY]: this.state.history });
+            await StorageBridge.set({ [CONFIG.STORAGE.KEYS.HISTORY]: this.state.history });
             this._resolveHistoryPersistPromise();
             return;
         }
@@ -404,7 +404,7 @@ class StateManager {
         try {
             const previousSettings = { ...this.state.settings };
             this.state.settings = { ...this.state.settings, ...newSettings };
-            await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.SETTINGS]: this.state.settings });
+            await StorageBridge.set({ [CONFIG.STORAGE.KEYS.SETTINGS]: this.state.settings });
             Logger.debug('StateManager', 'Settings updated', {
                 previous: previousSettings,
                 new: newSettings,
@@ -427,7 +427,7 @@ class StateManager {
         try {
             this.state.domains = domains;
             this._rebuildDomainCache();
-            await chrome.storage.local.set({ [CONFIG.STORAGE.KEYS.DOMAINS]: domains });
+            await StorageBridge.set({ [CONFIG.STORAGE.KEYS.DOMAINS]: domains });
             Logger.debug('StateManager', 'Domains updated', { count: domains.length });
             this.notifyListeners('domains');
         } finally {
